@@ -1,0 +1,8 @@
+{
+  "name": "engineeringflow",
+  "version": "1.1.0",
+  "description": "DDQM engineering flow on Azure DevOps: Matt Pocock's idea-to-ship skills with specs and tickets on Azure Boards, a general Azure DevOps CLI, delivery to a merged PR, and guard/audit hooks.",
+  "author": { "name": "DDQM team" },
+  "keywords": ["azure-devops", "azure-boards", "workflow", "delivery", "guardrails"],
+  "dependencies": ["mattpocock-skills@claude-plugins-official"]
+}

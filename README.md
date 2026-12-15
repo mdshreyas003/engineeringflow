@@ -1,0 +1,122 @@
+# engineeringflow
+
+The DDQM developer's flow on Azure DevOps, from an assigned Story, PBI or Bug to a merged pull request. Progress is
+tracked on the developer's machine, every step forward is the developer's approval, and nothing reaches Azure DevOps
+until they say so. The PR description is written from the developer's own storyline.
+
+## Scope
+
+**In scope**
+- One work item's lifecycle on a developer machine: intake, technical spec, build, manual verification, PR, review,
+  close-out, with an approval gate at each step.
+- A central local record per work item, outside every branch, so work items run in parallel and any session can resume.
+- Azure Boards and pull requests from Claude Code: read, create, link, comment, deliver, review.
+- Independent review and UI-test subagents for the verification step.
+- Guarding and logging the outward actions an agent takes.
+
+**Out of scope**
+- Matt Pocock's skills themselves (`/grill-with-docs`, `/tdd`, `/code-review`, `/pr`, `/prototype`, ...). They come
+  from the `mattpocock-skills` plugin, a declared dependency; this plugin runs them inside its stages.
+- The repo's own configuration: `docs/agents/` (tracker, tags, domain docs), `GLOSSARY.md`, `docs/adr/`,
+  `.claude/engineeringflow.json` (worktree and verify settings).
+- Building and running the app (`.devcontainer/`) and the product playbooks (`.claude/product-interaction/`).
+- Pipelines, releases, wikis, and anything else in Azure DevOps outside Boards and pull requests.
+
+## The flow
+
+| Stage | What happens | Skill | Leaves the machine on approval |
+|---|---|---|---|
+| intake | read the work item, agree on what it asks | `/engineeringflow:start` | nothing |
+| spec | shape it (`/grill-with-docs`), write the technical spec, plan Tasks | `engineeringflow:spec` | the spec Task (tag `spec`) and new Tasks |
+| build | implement test-first in the item's worktree, commit locally | `engineeringflow:build` | nothing |
+| verify | the developer runs the app and tests by hand; optional reviewer and UI-test agents | `engineeringflow:verify` | nothing |
+| pr | write the PR description from the storyline, with screenshots | `engineeringflow:ado-delivery` | push and PR |
+| review | answer comments, change code or spec | `engineeringflow:ado-delivery` | each push and reply batch |
+| merged | close locally: archive, remove worktree and branch | `engineeringflow:ado-delivery` | board state changes |
+
+Say **"next"** in any session (`engineeringflow:next`) to resume a work item where it stands. **`/engineeringflow:status`**
+shows everything in progress, syncs with Azure DevOps and tidies up.
+
+### Where things live
+
+| What | Where |
+|---|---|
+| PM's spec | the Story/PBI/Bug description (never edited) |
+| Developer's spec | child Task `SPEC: <title>`, tagged `spec` |
+| Implementation Tasks | new child Tasks, blocking edges as Predecessor links |
+| Code, tests, ADRs, glossary | the item's worktree `.worktrees/<id>-<slug>` on branch `wi/<id>-<slug>` |
+| Local record | `~/.engineeringflow/<repo>/items/<id>/` (override: `ENGINEERINGFLOW_HOME`) |
+
+The local record holds `state.json` (stage, approvals, ids), `context.md` (the work item as fetched), `spec.md`,
+`journal.md` (the storyline), `verify.md`, `pr.md` and `screenshots/`. It is never committed, survives branch
+switches, and is shared by every session and worktree. Closing archives it to `archive/<id>-<date>/`.
+
+## What's inside
+
+```
+engineeringflow/
+├── .claude-plugin/plugin.json   manifest; depends on mattpocock-skills@claude-plugins-official
+├── RULES.md                     the rules every stage follows: record, gates, worktree, storyline
+├── skills/
+│   ├── start/                   pick a work item, intake (user-invoked)
+│   ├── spec/  build/  verify/   one skill per stage
+│   ├── ado-delivery/            pr, review, close-out
+│   ├── next/                    router: resumes any work item at its stage
+│   └── status/                  overview, sync, tidy up (user-invoked)
+├── agents/
+│   ├── reviewer.md              independent, read-only review against the spec and AGENTS.md
+│   └── ui-tester.md             drives the app through the UI checks, takes screenshots
+├── tools/
+│   ├── flow/flow.mjs            the local record: stages, approvals, journal, worktrees, verify, close, clean
+│   └── ado/ado.mjs              Azure DevOps: Boards commands, and `pr` for pull requests
+├── hooks/                       guard (asks before PR completion, approving votes, force-push) and audit log
+└── tests/                       node --test
+```
+
+Node 18+ with the standard library only: no `npm install`, no Azure CLI needed.
+
+## The tools
+
+```powershell
+node .claude/plugins/engineeringflow/tools/flow/flow.mjs --help
+node .claude/plugins/engineeringflow/tools/ado/ado.mjs --help
+```
+
+**flow**: `status`, `show <id>`, `sync`, `start <id>`, `approve <id> --note`, `move <id> <stage> --reason`,
+`log <id> --kind`, `set <id>`, `worktree <id>`, `verify <id>`, `storyline <id>`, `close <id>`, `clean`.
+`close` and `clean` are dry runs until `--yes`.
+
+**ado**: reads the organization, project and repository from the git remote and prints JSON. Bodies are Markdown.
+`--dry-run` shows any write without sending it.
+
+| Boards | Pull requests (`ado.mjs pr ...`) |
+|---|---|
+| `check`, `me` | `list [--mine] [--status] [--search]` |
+| `show <id>... [--md --out <file>]`, `comments <id>` | `show <pr>`, `checks <pr>`, `threads <pr> [--all]` |
+| `mine`, `query --wiql "..."` | `create --source <branch> --title ... --work-item <id>` |
+| `children <id>`, `frontier <id> [--skip-tag spec]` | `update <pr>`, `comment <pr>`, `reply <pr> <thread>` |
+| `create --type <t> --title ... [--parent] [--blocked-by]...` | `thread-status <pr> <thread> <status>` |
+| `update <id> [--state] [--assign me] [--add-tag] [--field k=v]` | `reviewer <pr> --reviewer <email>`, `attach <pr> <file>` |
+| `comment <id>`, `link <id>`, `unlink <id>` | `vote <pr> <n>`, `complete <pr> --merge <strategy>` (gated) |
+
+## Setup
+
+1. **Credentials.** A PAT with Work Items (read & write), Code (read & write) and Build (read) in your user
+   environment as `AZURE_DEVOPS_PAT`; restart Claude Code. A signed-in Azure CLI works instead.
+2. **Install.** `.claude/settings.json` declares this folder as the `ddqm` marketplace and enables
+   `engineeringflow@ddqm`; Claude Code offers to install it when you trust the folder, or run
+   `claude plugin install engineeringflow@ddqm --scope project`. This also installs `mattpocock-skills`.
+3. **Repo config.** `.claude/engineeringflow.json`: base branch, worktree folder, files to copy into a new worktree
+   (git-ignored ones the build needs), and the `verify` command. For DDQM, verify runs the build and tests in the dev
+   container, in the worktree's folder.
+4. **Check.** `ado.mjs check` prints `"ok": true`; `flow.mjs status` prints an empty list.
+
+The audit log goes to `~/.claude/engineeringflow/audit.log` (override: `ENGINEERINGFLOW_AUDIT_DIR`).
+
+## Changing it
+
+- Tests: `node --test .claude/plugins/engineeringflow/tests/`. New behaviour in the tools or hooks gets a test.
+- Keep the tools general: `ado` mirrors Azure DevOps concepts, `flow` mirrors the lifecycle. Process belongs in the
+  skills and RULES.md, repo specifics in `.claude/engineeringflow.json` and `docs/agents/`.
+- A skill or hook change needs the developer's yes first (`AGENTS.md`).
+- Bump `version` in `.claude-plugin/plugin.json`, then `claude plugin validate .claude/plugins/engineeringflow`.
