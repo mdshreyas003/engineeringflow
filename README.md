@@ -51,6 +51,56 @@ The local record holds `state.json` (stage, approvals, ids), `context.md` (the w
 `journal.md` (the storyline), `verify.md`, `pr.md` and `screenshots/`. It is never committed, survives branch
 switches, and is shared by every session and worktree. Closing archives it to `archive/<id>-<date>/`.
 
+## Spec corpus
+
+Each repository can commit a small, team-shareable corpus under `.engineering/`. It is the durable side of the
+developer's local record: capabilities, one immutable change spec per work item, and ADRs.
+
+```
+.engineering/
+  config.json                 optional
+  policy.json                 optional gate/risk policy (read and passed through)
+  glossary.md
+  adr/<NNNN-slug>.md
+  specs/capabilities/<area>.md
+  specs/changes/<workitem-id>-<slug>.md
+  .index/                     generated locally; add to .gitignore
+```
+
+Documents start with a small YAML-ish front matter block (`key: value`, `key: [a, b]`, quoted strings, booleans and
+numbers; multiline values are not supported):
+
+| Kind | Status | Required fields (besides `kind`, `status`, `id`, `title`, `area`) | Used for |
+|---|---|---|---|
+| `capability` | `active`, `retired` | active: `owner`, `last_verified`, non-empty `requirements` | requirements (`REQ-<AREA>-<NNN>`), invariants, `decisions`, `symbols`, `tests`, supersession |
+| `change` | `draft`, `approved`, `shipped`, `superseded`, `abandoned` | `work_item`, `risk` (`low`, `medium`, `high`) | one per work item; `requirements`, `new_requirements`, `decisions`, `symbols`, `tests`, `tags`, `pr`, `verified_at` |
+| `adr` | `accepted`, `superseded`, `deprecated` | `date` | decisions, supersession, area |
+
+A change spec has `## Problem`, `## Change`, `## Acceptance criteria`, `## Decisions` and `## Verification` sections.
+`decisions`, `supersedes` and `superseded_by` are relative Markdown links to other corpus files (from
+`.engineering/specs/...`, an ADR is `../../adr/0001-...md`). `templates/` has a starting point for each kind.
+
+Lifecycle rules are enforced by `flow spec lint`: ids are unique, links resolve and supersession is symmetric;
+shipped changes need tests, symbols, acceptance criteria, no `TODO` markers and a PR or `verified_at`; active
+capabilities need an owner, `last_verified` and requirements. A shipped change without the `internal` or `docs-only`
+tag must be accompanied by a capability doc sharing its area, so shipping code cannot leave the capability stale.
+
+```powershell
+node tools/flow/flow.mjs index --root <repo> [--full]     # build .engineering/.index
+node tools/flow/flow.mjs find "snapshot reader" --area payments --kind change
+node tools/flow/flow.mjs context --item 42 --stage build --bytes 8000
+node tools/flow/flow.mjs spec lint --changed-files changed.txt
+node tools/flow/flow.mjs promote 42 --write --note "these are my decisions"
+node tools/flow/flow.mjs serve --port 0                  # read-only http://127.0.0.1:<port>
+```
+
+`find` builds the index when it is missing and returns ranked results with provenance (path, heading, line and why
+included), using BM25 over requirement ids and symbols first, then prose, then status/recency/area weights. `context`
+returns a stage-scoped pack (`intake`, `spec`, `build`, `verify`, `pr`, `review`) bounded by `--bytes`, with the omitted
+documents listed; packs are cached under `.engineering/.index/packs/`. `promote` is a dry run unless `--write` is
+given, and `--write` needs `--note` in the developer's own words. `serve` is read-only: only GET/HEAD, an in-memory
+index, and no writes to the repository.
+
 ## What's inside
 
 ```
@@ -68,9 +118,12 @@ engineeringflow/
 │   └── ui-tester.md             drives the app through the UI checks, takes screenshots
 ├── tools/
 │   ├── flow/flow.mjs            the local record: stages, approvals, journal, worktrees, verify, close, clean
+│   ├── specs/                   corpus parsing, index/search, context, lint, promote and the read-only server
 │   └── ado/ado.mjs              Azure DevOps: Boards commands, and `pr` for pull requests
+├── templates/                   capability, change and ADR templates
 ├── hooks/                       guard (asks before PR completion, approving votes, force-push) and audit log
-└── tests/                       node --test
+├── tests/                       node --test
+└── package.json                 private; scripts for tests and spec lint
 ```
 
 Node 18+ with the standard library only: no `npm install`, no Azure CLI needed.
@@ -83,8 +136,9 @@ node .claude/plugins/engineeringflow/tools/ado/ado.mjs --help
 ```
 
 **flow**: `status`, `show <id>`, `sync`, `start <id>`, `approve <id> --note`, `move <id> <stage> --reason`,
-`log <id> --kind`, `set <id>`, `worktree <id>`, `verify <id>`, `storyline <id>`, `close <id>`, `clean`.
-`close` and `clean` are dry runs until `--yes`.
+`log <id> --kind`, `set <id>`, `worktree <id>`, `verify <id>`, `storyline <id>`, `close <id>`, `clean`, plus the
+spec corpus commands `index`, `find`, `context`, `spec lint` (alias `lint`), `promote` and `serve`.
+`close` and `clean` are dry runs until `--yes`; `promote` is a dry run until `--write --note`.
 
 **ado**: reads the organization, project and repository from the git remote and prints JSON. Bodies are Markdown.
 `--dry-run` shows any write without sending it.
@@ -115,7 +169,8 @@ The audit log goes to `~/.claude/engineeringflow/audit.log` (override: `ENGINEER
 
 ## Changing it
 
-- Tests: `node --test .claude/plugins/engineeringflow/tests/`. New behaviour in the tools or hooks gets a test.
+- Tests: `node --test .claude/plugins/engineeringflow/tests/` (or `npm test`). New behaviour in the tools or hooks gets a test.
+- Spec corpus: `npm run lint:specs` validates the repository's `.engineering/` (harmless when absent).
 - Keep the tools general: `ado` mirrors Azure DevOps concepts, `flow` mirrors the lifecycle. Process belongs in the
   skills and RULES.md, repo specifics in `.claude/engineeringflow.json` and `docs/agents/`.
 - A skill or hook change needs the developer's yes first (`AGENTS.md`).

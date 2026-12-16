@@ -1,0 +1,14 @@
+{
+  "name": "engineeringflow",
+  "version": "1.1.0",
+  "private": true,
+  "description": "DDQM engineering flow: local work-item record, Azure DevOps CLI, committed spec corpus and read-only console.",
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/",
+    "lint:specs": "node tools/flow/flow.mjs spec lint ."
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

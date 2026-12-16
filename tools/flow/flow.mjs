@@ -7,13 +7,17 @@ import {
   appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, parseRemote } from '../ado/lib.mjs';
 import {
   DEFAULT_CONFIG, STAGES, STAGE_INFO, approve, checkStage, fillTemplate, journalEntry, move, newState, parseDuration,
   parseJournal, planClean, slugify,
 } from './flowlib.mjs';
+import { CONTEXT_STAGES, buildContext, lintCorpus, normalizeRel, searchDocs, toPosix } from '../specs/corpus.mjs';
+import { promoteItem } from '../specs/promote.mjs';
+import { startServer } from '../specs/server.mjs';
+import { ensureCorpus, loadCorpus, packKey, readPack, writePack } from '../specs/store.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ADO = join(HERE, '..', 'ado', 'ado.mjs');
@@ -44,6 +48,20 @@ Workspace
   verify <id>                    Build and test in the work item's worktree (repo config "verify").
   storyline <id>                 Everything the PR description is written from: item, spec, journal, checks, screenshots.
 
+Spec corpus (committed under .engineering/)
+  index [--root <repo>] [--full]  Build the local .index (manifest, docs, terms, graph); --full ignores the manifest.
+  find <query...> [--area X] [--status S] [--kind K] [--limit N]
+                                 Ranked corpus search with provenance; builds the index if missing.
+  context --item <id> --stage <stage> [--bytes N]
+                                 Bounded, stage-scoped context pack with explicit omissions.
+                                 Stages: ${CONTEXT_STAGES.join(', ')}.
+  spec lint [--root <repo>] [--changed-files <list|file>] [--base <ref>]
+                                 Validate front matter, links, shipped changes, capability updates. (alias: lint)
+  promote <id> [--adr <slug>] [--title <t>] [--area <a>] [--write --note <words>]
+                                 Preview a committed change spec (and ADR draft) from the storyline;
+                                 --write needs the developer's approval in their own words.
+  serve [--root <repo>] [--port 0]  Read-only console on 127.0.0.1: items, corpus search, drift hints.
+
 Housekeeping
   close <id> [--force] [--yes]   Archive a merged work item: remove its worktree and local branch. Dry run without --yes.
   clean [--older-than 30d] [--yes]  Close merged items, list stale ones, purge old archives. Dry run without --yes.
@@ -66,14 +84,26 @@ function git(args, cwd, { allowFail = false } = {}) {
 }
 
 // The main checkout, also when run from inside a worktree.
-function mainRepo() {
-  const common = git(['rev-parse', '--path-format=absolute', '--git-common-dir'], process.cwd(), { allowFail: true });
+function mainRepo(cwd = process.cwd()) {
+  const common = git(['rev-parse', '--path-format=absolute', '--git-common-dir'], cwd, { allowFail: true });
   if (!common) throw new Error('not inside a git repository');
   return dirname(common);
 }
 
-function repoContext() {
-  const repo = mainRepo();
+function rootArg(args) {
+  return resolve(args.root ? String(args.root) : process.cwd());
+}
+
+function repoContext(rootOverride) {
+  const cwd = rootOverride ? resolve(rootOverride) : process.cwd();
+  let repo;
+  try {
+    repo = mainRepo(cwd);
+  } catch (err) {
+    // Spec commands may be pointed at a plain folder; the local record commands still need git.
+    if (!rootOverride) throw err;
+    repo = cwd;
+  }
   const remote = git(['remote', 'get-url', 'origin'], repo, { allowFail: true });
   const name = (remote && parseRemote(remote)?.repository) || basename(repo);
   const home = resolve(process.env.ENGINEERINGFLOW_HOME || join(homedir(), '.engineeringflow'));
@@ -154,6 +184,37 @@ function listItems(ctx) {
   return readdirSync(ctx.items)
     .filter((d) => existsSync(join(ctx.items, d, 'state.json')))
     .map((d) => JSON.parse(readFileSync(join(ctx.items, d, 'state.json'), 'utf8')));
+}
+
+// ---------- spec corpus helpers ----------
+
+function normalizeChangedPath(root, value) {
+  const raw = toPosix(String(value ?? '')).trim().replace(/^"+|"+$/g, '');
+  if (!raw) return null;
+  const rel = isAbsolute(raw) ? toPosix(relative(root, raw)) : raw.replace(/^\.\//, '');
+  return normalizeRel(rel);
+}
+
+// Explicit --changed-files wins; otherwise --base makes a git diff. null means "not supplied".
+function changedFilesFor(root, args) {
+  if (args['changed-files'] !== undefined) {
+    const raw = String(args['changed-files']);
+    const asFile = existsSync(resolve(raw)) && statSync(resolve(raw)).isFile();
+    const lines = asFile ? readFileSync(resolve(raw), 'utf8').split(/\r?\n/) : raw.split(',');
+    return lines.map((line) => line.trim()).filter((line) => line && !line.startsWith('#'))
+      .map((line) => normalizeChangedPath(root, line)).filter(Boolean);
+  }
+  if (args.base) {
+    const out = git(['diff', '--name-only', `${args.base}...HEAD`], root) ?? '';
+    return out.split('\n').map((line) => line.trim()).filter(Boolean).map((line) => normalizeChangedPath(root, line)).filter(Boolean);
+  }
+  return null;
+}
+
+function lintSpecs(root, args) {
+  const changedFiles = changedFilesFor(root, args);
+  const corpus = loadCorpus(root, { writeIndex: false, reuse: false });
+  return lintCorpus({ docs: corpus.docs, changedFiles, exists: (p) => existsSync(join(root, p)) });
 }
 
 // ---------- commands ----------
@@ -353,6 +414,98 @@ const commands = {
     git(['worktree', 'prune'], ctx.repo, { allowFail: true });
     print({ ...done, stale: plan.stale });
   },
+
+  // ---------- spec corpus ----------
+
+  index(ctx, args) {
+    const root = rootArg(args);
+    const full = Boolean(args.full);
+    const corpus = loadCorpus(root, { full, writeIndex: true });
+    print({
+      root, corpus: '.engineering', exists: corpus.exists,
+      files: corpus.files.length, docs: corpus.docs.length,
+      parsed: corpus.built.parsed, reused: corpus.built.reused, removed: corpus.built.removed,
+      terms: Object.keys(corpus.index.terms).length, edges: corpus.graph.edges.length,
+      index: corpus.exists ? '.engineering/.index' : null, full,
+    });
+  },
+
+  find(ctx, args) {
+    const root = rootArg(args);
+    const query = args._.slice(1).join(' ').trim();
+    const limit = args.limit === undefined ? 10 : Number(args.limit);
+    if (!Number.isInteger(limit) || limit <= 0) throw new Error('--limit must be a positive integer');
+    const filters = { area: args.area ?? '', status: args.status ?? '', kind: args.kind ?? '' };
+    const corpus = ensureCorpus(root, { writeIndex: true });
+    if (!corpus.exists) {
+      return print({ query, filters, total: 0, results: [], reason: `no .engineering corpus at ${join(root, '.engineering')}` });
+    }
+    const results = searchDocs(corpus, { query, ...filters, limit });
+    print({ query, filters, total: results.length, results });
+  },
+
+  context(ctx, args) {
+    const id = needId(args.item ?? args._[1]);
+    const stage = String(args.stage ?? '');
+    if (!stage) throw new Error('context needs --stage (intake, spec, build, verify, pr, review)');
+    if (!CONTEXT_STAGES.includes(stage)) throw new Error(`unknown context stage "${stage}"; stages: ${CONTEXT_STAGES.join(', ')}`);
+    const budget = args.bytes === undefined ? 8000 : Number(args.bytes);
+    if (!Number.isInteger(budget) || budget <= 0) throw new Error('--bytes must be a positive integer');
+    const root = rootArg(args);
+    const corpus = ensureCorpus(root, { writeIndex: true });
+    let record = null;
+    try { record = load(repoContext(root), id); } catch { /* local record is optional for context */ }
+    const change = corpus.docs.find((d) => d.kind === 'change'
+      && (d.idKey === String(id) || d.workItemKey === String(id) || d.filenameId === String(id)));
+    const recordArea = Array.isArray(record?.area) ? record.area[0] : record?.area;
+    const area = String(args.area ?? change?.area?.[0] ?? recordArea ?? '').trim();
+    const pack = buildContext(corpus, { itemId: id, stage, area, budget });
+    if (corpus.exists) {
+      const key = packKey(corpus, { itemId: id, stage, area, budget });
+      const cached = readPack(root, key);
+      if (cached) return print({ ...cached, cache: { hit: true, key } });
+      writePack(root, key, pack);
+      pack.cache = { hit: false, key };
+    }
+    print(pack);
+  },
+
+  spec(ctx, args) {
+    if (args._[1] !== 'lint') throw new Error('spec needs a subcommand: lint');
+    const result = lintSpecs(rootArg(args), args);
+    print(result);
+    if (!result.ok) process.exitCode = 1;
+  },
+
+  lint(ctx, args) {
+    const result = lintSpecs(rootArg(args), args);
+    print(result);
+    if (!result.ok) process.exitCode = 1;
+  },
+
+  promote(ctx, args) {
+    const id = needId(args._[1]);
+    const record = load(ctx, id);
+    const p = paths(ctx, id);
+    const read = (file) => (existsSync(file) ? readFileSync(file, 'utf8') : '');
+    const result = promoteItem({
+      root: ctx.repo, itemId: id, record, recordPaths: p,
+      journalText: read(p.journal), specText: read(p.spec), verifyText: read(p.verify),
+      adrSlug: args.adr, title: args.title, area: args.area, note: args.note,
+      write: Boolean(args.write), now: now(),
+    });
+    print(result);
+  },
+
+  async serve(ctx, args) {
+    const port = args.port === undefined ? 0 : Number(args.port);
+    if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('--port must be an integer between 0 and 65535');
+    const started = await startServer({ root: ctx.repo, port });
+    print({ url: started.url, port: started.port, root: ctx.repo, readOnly: true });
+    const stop = () => { started.close().then(() => process.exit(0), () => process.exit(0)); };
+    process.on('SIGINT', stop);
+    process.on('SIGTERM', stop);
+  },
 };
 
 // ---------- main ----------
@@ -364,9 +517,13 @@ function main() {
   if (args.help || !cmd) { console.log(HELP); process.exit(args.help ? 0 : 1); }
   if (!commands[cmd]) { console.error(`flow: unknown command "${cmd}"; see --help`); process.exit(1); }
   try {
-    const ctx = repoContext();
-    COPIED = ctx.config.copyIntoWorktree;
-    commands[cmd](ctx, args);
+    const needsRepo = !['index', 'find', 'context', 'spec', 'lint'].includes(cmd);
+    const ctx = needsRepo || args.root ? repoContext(args.root ? rootArg(args) : undefined) : null;
+    if (ctx) COPIED = ctx.config.copyIntoWorktree;
+    const result = commands[cmd](ctx, args);
+    if (result && typeof result.then === 'function') {
+      result.catch((err) => { console.error(`flow: ${err.message}`); process.exit(1); });
+    }
   } catch (err) {
     console.error(`flow: ${err.message}`);
     process.exit(1);
