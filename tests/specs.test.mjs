@@ -392,6 +392,22 @@ test('lint: links, duplicate requirements, shipped-change and capability-update 
     const clean = lintCorpus({ docs: corpus.docs, changedFiles: null, exists });
     assert.equal(clean.ok, true, JSON.stringify(clean.errors, null, 2));
 
+    const hyphenated = parseDoc('.engineering/specs/capabilities/checkout-ui.md', `---
+kind: capability
+id: checkout-ui
+title: Checkout UI
+status: active
+area: [checkout-ui]
+owner: team-checkout
+last_verified: 2026-12-01
+requirements: [REQ-CHECKOUT-UI-001]
+---
+# Checkout UI
+`);
+    const hyphenLint = lintCorpus({ docs: [hyphenated], changedFiles: null, exists });
+    assert.equal(hyphenLint.ok, true, JSON.stringify(hyphenLint.errors, null, 2));
+    assert.ok(!hyphenLint.warnings.some((w) => w.rule === 'requirement-format'), JSON.stringify(hyphenLint.warnings));
+
     const withChanged = lintCorpus({
       docs: corpus.docs,
       changedFiles: ['.engineering/specs/changes/43-saved-cards.md'],

@@ -765,7 +765,7 @@ export function lintCorpus({ docs = [], changedFiles = null, exists } = {}) {
       const key = req.toUpperCase();
       if (!reqDefs.has(key)) reqDefs.set(key, []);
       reqDefs.get(key).push(doc.path);
-      if (!/^REQ-[A-Z0-9]+-\d{3}$/.test(req)) warn(doc.path, 'requirement-format', `requirement id "${req}" does not match REQ-<AREA>-<NNN>`);
+      if (!/^REQ-[A-Z0-9]+(?:-[A-Z0-9]+)*-\d{3}$/.test(req)) warn(doc.path, 'requirement-format', `requirement id "${req}" does not match REQ-<AREA>-<NNN>`);
     }
 
     // Links resolve, and supersession is symmetric when both docs are in the corpus.
