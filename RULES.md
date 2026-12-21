@@ -4,6 +4,8 @@ Every engineeringflow skill follows these. `FLOW` is `node "${CLAUDE_PLUGIN_ROOT
 `node "${CLAUDE_PLUGIN_ROOT}/tools/ado/ado.mjs"`; in files outside a skill, the same tools sit at
 `.claude/plugins/engineeringflow/tools/`.
 
+Every stage first reads the product repo's `CLAUDE.local.md`, then only the `.claude/product-interaction/app/` file its stage needs: spec and build UI work → `UI.md`; verify → `APP.md` and `UI.md`; data work → `DATA.md`.
+
 ## The record
 
 `FLOW show <id>` is the truth about where a work item stands: its stage, approvals, worktree, branch, spec Task, Tasks,

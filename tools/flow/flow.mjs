@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs, parseRemote } from '../ado/lib.mjs';
 import {
   DEFAULT_CONFIG, STAGES, STAGE_INFO, approve, checkStage, fillTemplate, journalEntry, move, newState, parseDuration,
-  parseJournal, planClean, slugify,
+  parseJournal, planClean, slugify, uiGate,
 } from './flowlib.mjs';
 import { CONTEXT_STAGES, buildContext, lintCorpus, normalizeRel, searchDocs, toPosix } from '../specs/corpus.mjs';
 import { promoteItem } from '../specs/promote.mjs';
@@ -37,11 +37,15 @@ Overview
 
 Lifecycle
   start <id>                     Create the local record (or reopen it) and fetch the work item's context.
-  approve <id> [--note <text>]   The developer approved the current stage: record it, move to the next one.
+  approve <id> [--note <text>] [--accept-gap <reason>]
+                                 The developer approved the current stage: record it, move to the next one.
+                                 A UI item (ui: true) leaves spec only with ui-contract.md holding UI-<n> rows,
+                                 and verify only with a passing ui/result.json, or --accept-gap (logged as a decision).
   move <id> <stage> --reason <t> Move to any stage without approval (e.g. review → build for a change).
   log <id> (--text <md> | --file <path|->) [--kind decision|change|test|review|note]
                                  Append to the storyline (journal.md).
   set <id> [--spec-task N] [--task N]... [--pr N] [--branch B]   Record ids created on Azure DevOps.
+  set <id> --ui true|false       Mark the item as touching UI (.razor): turns on the UI contract and journey gates.
 
 Workspace
   worktree <id> [--slug <s>]     Create the work item's git worktree and branch from origin/<base>.
@@ -131,6 +135,10 @@ const paths = (ctx, id) => {
     verify: join(dir, 'verify.md'),
     pr: join(dir, 'pr.md'),
     screenshots: join(dir, 'screenshots'),
+    uiContract: join(dir, 'ui-contract.md'),
+    uiMock: join(dir, 'ui', 'mock.html'),
+    uiJourney: join(dir, 'ui', 'journey.cjs'),
+    uiResult: join(dir, 'ui', 'result.json'),
   };
 };
 
@@ -176,7 +184,7 @@ function worktreeInfo(state, copied = COPIED) {
 
 const brief = (s) => ({
   id: s.id, type: s.type, title: s.title, stage: s.stage, updatedAt: s.updatedAt,
-  branch: s.branch, pr: s.pr, specTask: s.specTask, worktree: worktreeInfo(s),
+  branch: s.branch, pr: s.pr, specTask: s.specTask, ui: Boolean(s.ui), worktree: worktreeInfo(s),
 });
 
 function listItems(ctx) {
@@ -260,8 +268,17 @@ const commands = {
   approve(ctx, args) {
     const id = needId(args._[1]);
     const before = load(ctx, id);
+    const p = paths(ctx, id);
+    const contract = existsSync(p.uiContract) ? readFileSync(p.uiContract, 'utf8') : null;
+    let result = null;
+    if (existsSync(p.uiResult)) {
+      try { result = JSON.parse(readFileSync(p.uiResult, 'utf8')); } catch (err) { result = { parseError: err.message }; }
+    }
+    const refused = uiGate(before, { contract, result, acceptGap: args['accept-gap'] });
+    if (refused) throw new Error(`cannot approve ${before.stage}: ${refused}`);
     const after = approve(before, { note: args.note, now: now() });
     save(ctx, after);
+    if (args['accept-gap'] !== undefined) journal(ctx, before, 'decision', `Accepted a known UI gap to leave verify: ${args['accept-gap']}`);
     journal(ctx, before, 'approval', `Developer approved **${before.stage}**${args.note ? `: ${args.note}` : '.'} Next: ${after.stage}.`);
     print({ id, approved: before.stage, stage: after.stage, next: STAGE_INFO[after.stage] });
   },
@@ -297,6 +314,10 @@ const commands = {
     if (args.task) next.tasks = [...new Set([...s.tasks, ...args.task.map((t) => n(t, 'task'))])];
     if (args.pr !== undefined) next.pr = n(args.pr, 'pr');
     if (args.branch !== undefined) next.branch = args.branch;
+    if (args.ui !== undefined) {
+      if (!['true', 'false'].includes(args.ui)) throw new Error('--ui expects true or false');
+      next.ui = args.ui === 'true';
+    }
     save(ctx, next);
     print(brief(next));
   },

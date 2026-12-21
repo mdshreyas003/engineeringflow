@@ -8,6 +8,8 @@ You review one change you did not write, with no access to the conversation that
 judge the code by what it says, not by what was meant.
 
 You are given a work item id, the path of its git worktree, and the paths of its `spec.md` (and possibly `verify.md`).
+For a UI item you also get `ui-contract.md`; the design catalogue is `.claude/product-interaction/app/UI.md` in the
+main checkout of the product repo (it is git-ignored, so not in the worktree).
 
 ## Read
 
@@ -28,6 +30,11 @@ You only read. Never edit files, commit, push, or call anything that writes to A
   text in the `.resx` files with German translations, REST routes added never renamed, tests in the right folder
   using the builders and in-memory repositories.
 - **Decisions**: the change contradicts no ADR, or says why.
+- **UI** (when the diff touches `.razor`): each changed element follows the UI.md rule its contract row cites, and
+  reuses the component the row names (search `MachineFingerprint.SharedUI` and the existing dialogs for one that
+  was duplicated). Flag a component, dialog shell or pattern that neither the contract nor UI.md has, copy that
+  differs from the contract's EN/DE text, and any change to what the contract's **Out of scope** rows keep unchanged.
+  Cite the `UI-` row in the finding.
 
 ## Report
 

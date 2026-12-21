@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   STAGES, approve, fillTemplate, journalEntry, move, newState, nextStage, parseDuration, parseJournal, planClean, slugify,
+  uiContractRows, uiGate, uiResultFailures,
 } from '../tools/flow/flowlib.mjs';
 
 const FLOW = join(dirname(fileURLToPath(import.meta.url)), '..', 'tools', 'flow', 'flow.mjs');
@@ -132,6 +133,99 @@ test('flow: approve, log, worktree, close across a real git repo', () => {
     assert.ok(!existsSync(dir), 'record moved to the archive');
     assert.equal(flow('status').out.items.length, 0);
     assert.equal(flow('clean').out.dryRun, true);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ---------- UI gates ----------
+
+const CONTRACT = '# UI contract\n\n| Id | Element | Rule | Tags |\n|---|---|---|---|\n| UI-1 | Upload button | UI.md: toolbar action | |\n| UI-2 | Empty state | new pattern: none fits | visual |\n';
+
+test('uiContractRows reads UI-<n> rows and ignores placeholders', () => {
+  assert.deepEqual(uiContractRows(CONTRACT), ['UI-1', 'UI-2']);
+  assert.deepEqual(uiContractRows('| UI-5 `visual` | id cell with a tag |'), ['UI-5']);
+  assert.deepEqual(uiContractRows('| UI-3 | a |\n| UI-3 | again |\n|  UI-12  | b |'), ['UI-3', 'UI-12']);
+  assert.deepEqual(uiContractRows('| UI-<n> | template row |\nSee UI-4 in prose.'), []);
+});
+
+test('uiResultFailures: passing rows pass; failures, empty results and console errors do not', () => {
+  assert.deepEqual(uiResultFailures({ rows: [{ id: 'UI-1', status: 'pass' }, { id: 'UI-2', ok: true }] }), []);
+  assert.match(uiResultFailures({ rows: [{ id: 'UI-1', status: 'fail', error: 'no button' }] })[0], /UI-1: fail \(no button\)/);
+  assert.match(uiResultFailures({ rows: [] })[0], /no rows/);
+  assert.match(uiResultFailures({ rows: [{ id: 'UI-1', status: 'pass' }], consoleErrors: ['boom'] })[0], /console/);
+  assert.match(uiResultFailures({ results: [{ id: 'UI-1', pass: false }] })[0], /UI-1/);
+  assert.match(uiResultFailures([])[0], /not a JSON object/);
+});
+
+test('uiGate: only UI items are gated, at spec and verify', () => {
+  const at = (stage, ui = true) => ({ ...newState({ id: 1, type: 'Bug', title: 'T', url: 'u', now: T0 }), stage, ui });
+  const pass = { rows: [{ id: 'UI-1', status: 'pass' }] };
+  assert.equal(uiGate(at('spec', false)), null, 'non-UI item is not gated');
+  assert.match(uiGate(at('spec')), /ui-contract\.md/);
+  assert.match(uiGate(at('spec'), { contract: '| UI-<n> | x |' }), /no UI-<n> rows/);
+  assert.equal(uiGate(at('spec'), { contract: CONTRACT }), null);
+  assert.equal(uiGate(at('build')), null, 'build is not gated');
+  assert.match(uiGate(at('verify')), /no ui\/result\.json/);
+  assert.match(uiGate(at('verify'), { result: { parseError: 'bad' } }), /unreadable/);
+  assert.match(uiGate(at('verify'), { result: { rows: [{ id: 'UI-1', status: 'fail' }] } }), /failures: UI-1/);
+  assert.equal(uiGate(at('verify'), { result: pass }), null);
+  assert.equal(uiGate(at('verify'), { acceptGap: 'German copy pending translation' }), null);
+  assert.match(uiGate(at('verify'), { acceptGap: '  ' }), /needs a reason/);
+  assert.match(uiGate(at('spec'), { contract: CONTRACT, acceptGap: 'x' }), /only applies when leaving verify/);
+});
+
+test('flow: set --ui and the approve gates refuse and allow', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'engineeringflow-ui-'));
+  try {
+    const repo = join(tmp, 'Repo');
+    const home = join(tmp, 'home');
+    sh('git', ['init', '-b', 'main', repo], tmp);
+    const flow = (...args) => {
+      const r = spawnSync(process.execPath, [FLOW, ...args], { cwd: repo, encoding: 'utf8', env: { ...process.env, ENGINEERINGFLOW_HOME: home } });
+      return { code: r.status, out: r.stdout ? JSON.parse(r.stdout) : null, err: r.stderr };
+    };
+    const dir = join(home, 'Repo', 'items', '7');
+    mkdirSync(join(dir, 'ui'), { recursive: true });
+    writeFileSync(join(dir, 'state.json'), JSON.stringify({ ...newState({ id: 7, type: 'User Story', title: 'Upload AST', url: 'u', now: T0 }), stage: 'spec' }));
+    writeFileSync(join(dir, 'journal.md'), '# Storyline\n');
+
+    assert.match(flow('set', '7', '--ui', 'yes').err, /--ui expects true or false/);
+    assert.equal(flow('set', '7', '--ui', 'true').out.ui, true);
+    assert.equal(flow('show', '7').out.files.uiContract.exists, false);
+
+    // spec: refused without a contract, and with a contract without rows; allowed with one.
+    const noContract = flow('approve', '7', '--note', 'ok');
+    assert.equal(noContract.code, 1);
+    assert.match(noContract.err, /cannot approve spec: .*ui-contract\.md/);
+    writeFileSync(join(dir, 'ui-contract.md'), '| UI-<n> | template |\n');
+    assert.match(flow('approve', '7').err, /no UI-<n> rows/);
+    writeFileSync(join(dir, 'ui-contract.md'), CONTRACT);
+    assert.equal(flow('approve', '7', '--note', 'contract and mock approved').out.stage, 'build');
+    assert.equal(flow('approve', '7').out.stage, 'verify');
+
+    // verify: refused without a result and with a failure; allowed when it passes.
+    assert.match(flow('approve', '7').err, /no ui\/result\.json/);
+    writeFileSync(join(dir, 'ui', 'result.json'), JSON.stringify({ rows: [{ id: 'UI-1', status: 'fail' }] }));
+    assert.match(flow('approve', '7').err, /failures: UI-1/);
+    writeFileSync(join(dir, 'ui', 'result.json'), '{not json');
+    assert.match(flow('approve', '7').err, /unreadable/);
+    writeFileSync(join(dir, 'ui', 'result.json'), JSON.stringify({ rows: [{ id: 'UI-1', status: 'pass' }] }));
+    assert.equal(flow('approve', '7', '--note', 'checked by hand').out.stage, 'pr');
+
+    // --accept-gap lets a failing verify through and is logged as a decision.
+    assert.equal(flow('move', '7', 'verify', '--reason', 'retest').code, 0);
+    writeFileSync(join(dir, 'ui', 'result.json'), JSON.stringify({ rows: [{ id: 'UI-1', status: 'fail' }] }));
+    assert.equal(flow('approve', '7', '--accept-gap', 'x').out.stage, 'pr');
+    const journalMd = readFileSync(join(dir, 'journal.md'), 'utf8');
+    assert.match(journalMd, /verify · decision\n\nAccepted a known UI gap to leave verify: x/);
+    assert.match(flow('approve', '7', '--accept-gap', 'y').err, /only applies when leaving verify/, 'not at pr');
+
+    // A non-UI item is not gated.
+    assert.equal(flow('set', '7', '--ui', 'false').out.ui, false);
+    assert.equal(flow('move', '7', 'verify', '--reason', 'retest').code, 0);
+    rmSync(join(dir, 'ui', 'result.json'));
+    assert.equal(flow('approve', '7').out.stage, 'pr');
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

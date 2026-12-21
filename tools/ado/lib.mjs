@@ -37,7 +37,8 @@ const VALUE_FLAGS = new Set(['org', 'project', 'repo', 'type', 'title', 'descrip
   'area', 'iteration', 'state', 'assign', 'tags', 'add-tag', 'remove-tag', 'field', 'wiql', 'wiql-file', 'top',
   'fields', 'out', 'reason', 'source', 'target', 'reviewer', 'work-item', 'status', 'search', 'merge',
   'skip-tag', 'note', 'kind', 'slug', 'spec-task', 'task', 'pr', 'branch', 'older-than',
-  'root', 'limit', 'stage', 'item', 'bytes', 'base', 'changed-files', 'adr', 'port', 'query', 'path']);
+  'root', 'limit', 'stage', 'item', 'bytes', 'base', 'changed-files', 'adr', 'port', 'query', 'path',
+  'ui', 'accept-gap']);
 const REPEATABLE = new Set(['field', 'add-tag', 'remove-tag', 'blocked-by', 'blocks', 'related', 'child', 'reviewer',
   'work-item', 'task', 'skip-tag']);
 

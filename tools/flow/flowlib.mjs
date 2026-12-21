@@ -54,7 +54,7 @@ export function newState({ id, type, title, url, now }) {
   return {
     id, type, title, url, stage: 'intake',
     createdAt: now, updatedAt: now,
-    branch: null, worktree: null, specTask: null, tasks: [], pr: null,
+    branch: null, worktree: null, specTask: null, tasks: [], pr: null, ui: false,
     approvals: [], moves: [],
   };
 }
@@ -106,4 +106,53 @@ export function planClean({ items, archives, now, olderThanMs }) {
       .map((i) => ({ id: i.id, stage: i.stage, updatedAt: i.updatedAt })),
     purge: archives.filter((a) => nowMs - Date.parse(a.archivedAt) > olderThanMs).map((a) => a.name),
   };
+}
+
+// ---------- UI gates ----------
+// An item with `ui: true` (it touches .razor) must have an approved UI contract to leave spec, and a passing
+// journey result to leave verify.
+
+// Ids of the contract's rows: table rows whose first cell is `UI-<n>`. Placeholders like `UI-<n>` don't count.
+export function uiContractRows(md) {
+  const ids = [...String(md ?? '').matchAll(/^\|\s*(UI-\d+)\b[^|<]*\|/gm)].map((m) => m[1]);
+  return [...new Set(ids)];
+}
+
+// Failures in a journey result (items/<id>/ui/result.json, written by the product repo's ui/run.cjs).
+// Rows are `rows` (or `results`), each with `status` "pass"/"fail" or a boolean `ok`/`pass`.
+// No rows, a row that did not pass, `ok: false`, `failed > 0` or console errors all count as failures.
+export function uiResultFailures(result) {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return ['result is not a JSON object'];
+  const rows = Array.isArray(result.rows) ? result.rows : Array.isArray(result.results) ? result.results : [];
+  const out = [];
+  if (!rows.length) out.push('no rows were run');
+  for (const r of rows) {
+    const status = String(r?.status ?? '').toLowerCase();
+    const passed = status ? ['pass', 'passed', 'ok'].includes(status) : r?.ok === true || r?.pass === true;
+    if (!passed) out.push(`${r?.id ?? '(row without id)'}: ${status || 'not passed'}${r?.error ? ` (${r.error})` : ''}`);
+  }
+  if (result.ok === false && !out.length) out.push('result says ok: false');
+  if (Number(result.failed) > 0 && !out.length) out.push(`${result.failed} failed`);
+  const errors = result.consoleErrors ?? result.errors;
+  if (Array.isArray(errors) && errors.length) out.push(`${errors.length} console/page error(s)`);
+  return out;
+}
+
+// Why the current stage of a UI item may not be approved, or null. contract: text or null; result: parsed
+// JSON, null when missing, or { parseError } when unreadable. acceptGap lets verify through with a known gap.
+export function uiGate(state, { contract = null, result = null, acceptGap } = {}) {
+  if (acceptGap !== undefined && state.stage !== 'verify') return '--accept-gap only applies when leaving verify';
+  if (acceptGap !== undefined && !String(acceptGap).trim()) return '--accept-gap needs a reason';
+  if (!state.ui) return null;
+  if (state.stage === 'spec') {
+    if (contract === null) return 'UI item: write ui-contract.md (templates/ui-contract.md) and get it approved with the mock before leaving spec';
+    if (!uiContractRows(contract).length) return 'UI item: ui-contract.md has no UI-<n> rows';
+  }
+  if (state.stage === 'verify' && acceptGap === undefined) {
+    if (result === null) return 'UI item: no ui/result.json; run ui/run.cjs <id>, or pass --accept-gap "<reason>"';
+    if (result.parseError) return `UI item: ui/result.json is unreadable (${result.parseError}); rerun ui/run.cjs <id>`;
+    const failures = uiResultFailures(result);
+    if (failures.length) return `UI item: ui/result.json has failures: ${failures.join('; ')}. Fix them, or pass --accept-gap "<reason>"`;
+  }
+  return null;
 }
