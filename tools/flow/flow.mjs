@@ -83,6 +83,7 @@ const print = (v) => console.log(JSON.stringify(v, null, 2));
 
 function git(args, cwd, { allowFail = false } = {}) {
   const r = spawnSync('git', args, { cwd, encoding: 'utf8' });
+  if (r.error) throw new Error(`Cannot run Git in ${cwd}: ${r.error.message}`);
   if (r.status !== 0 && !allowFail) throw new Error(`git ${args.join(' ')}: ${(r.stderr || r.stdout).trim()}`);
   return r.status === 0 ? r.stdout.trim() : null;
 }

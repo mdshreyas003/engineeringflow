@@ -32,8 +32,13 @@ Entry: stage `pr`. Exit: the PR exists with the description and screenshots, and
    - **What changed**: by behaviour, naming the key symbol; ADRs added.
    - **How it was verified**: the checks from `verify.md` with results; the independent review and UI test, if run.
    - **Screenshots**: before/after, one line each on what it proves (placeholders until uploaded).
+   - **Localization keys**: only when the branch adds keys. Run `git diff origin/main...HEAD -- '*.resx'` and list every
+     added key in a table: key, English text, where it is used (file and element), and why it exists. Say which
+     languages carry it and mention keys added to another language only (for example existing keys translated for the
+     first time). Find the usage with a search for the key name; no keys added, no section.
    - **Not covered**: known gaps the developer accepted, follow-ups.
    No review history, no "AI" narration, nothing the journal doesn't support.
+   Azure DevOps rejects a description over 4000 characters (HTTP 400): keep `pr.md` under that, tables terse.
 3. **Approve.** Show the developer `pr.md`, the commits that will be pushed, and the commands below. Iterate on the
    text until they approve; their edits are their understanding, so take them literally.
 4. **Raise**, only after approval:

@@ -1,5 +1,31 @@
 # engineeringflow
 
+## Start here for Codex on Windows
+
+Keep this checkout next to your product repo. Open PowerShell **in the product repo**.
+Use Node 18+ and an existing ADO login (see Setup for credentials). No Claude plugin or npm install required.
+
+```powershell
+$ef = (Resolve-Path ..\engineeringflow\flow.ps1).Path
+& $ef bugs            # bugs among your first 200 open project items
+& $ef start 123       # replace 123 with your ID, reads ADO and saves local context
+& $ef show 123        # resume here, including after restarting Codex
+& $ef status          # local records for this repo
+```
+
+Set $ef again in each new terminal. For a different folder layout use the absolute path to flow.ps1.
+Open Codex in the same product repo and give it this prompt with your ID and launcher path.
+
+> Run flow.ps1 show 123 and read the saved context. Summarize the repro, expected result and smallest
+> regression test. Ask me to confirm unclear behavior. After I approve the plan, reproduce the failure,
+> make the smallest fix and rerun the test and related suite. For UI bugs check the interaction in both
+> directions and verify unrelated controls still work. Record actual results with flow.ps1 log 123
+> --kind test --text "result". Report anything untested. Ask before stage approvals, pushes or ADO writes.
+
+The CLI records stages locally. Codex does not automatically run Claude skills or hooks.
+Use `& $ef approve 123` only after reviewing the current stage. It advances one stage locally.
+For the full Claude workflow and optional project configuration see below.
+
 The DDQM developer's flow on Azure DevOps, from an assigned Story, PBI or Bug to a merged pull request. Progress is
 tracked on the developer's machine, every step forward is the developer's approval, and nothing reaches Azure DevOps
 until they say so. The PR description is written from the developer's own storyline.
