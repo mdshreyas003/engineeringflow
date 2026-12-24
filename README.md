@@ -32,7 +32,7 @@ A small fix goes from Shape straight to Build and needs three decisions: confirm
 You need Claude Code, Node 18 or later, and git.
 
 ```
-claude plugin marketplace add <git URL or local folder of this repo>
+claude plugin marketplace add https://github.com/mdshreyas003/engineeringflow
 claude plugin install engineeringflow@engineeringflow
 ```
 
