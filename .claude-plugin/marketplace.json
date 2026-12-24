@@ -1,0 +1,8 @@
+{
+  "name": "engineeringflow",
+  "owner": { "name": "Shreyas" },
+  "description": "A defined way of working with a coding agent, from a story to a merged pull request.",
+  "plugins": [
+    { "name": "engineeringflow", "source": "./" }
+  ]
+}

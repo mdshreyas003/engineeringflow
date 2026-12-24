@@ -1,232 +1,423 @@
-// node --test .claude/plugins/engineeringflow/tests/
+// The rules of docs/flow-model.md: revisions, coverage, results, stages and what waits to be sent.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
-import {
-  STAGES, approve, fillTemplate, journalEntry, move, newState, nextStage, parseDuration, parseJournal, planClean, slugify,
-  uiContractRows, uiGate, uiResultFailures,
-} from '../tools/flow/flowlib.mjs';
+import * as m from '../tools/flow/model.mjs';
+import { parseFlowArgs, sends } from '../tools/flow/args.mjs';
 
-const FLOW = join(dirname(fileURLToPath(import.meta.url)), '..', 'tools', 'flow', 'flow.mjs');
-const T0 = '2026-12-01T10:00:00Z';
+const TEXT = `# Orders
+**Goal:** planners see open orders only
+**Left out:** export
 
-test('stages run in order and stop at merged', () => {
-  assert.deepEqual(STAGES.slice(0, 3), ['intake', 'spec', 'build']);
-  assert.equal(nextStage('verify'), 'pr');
-  assert.equal(nextStage('review'), 'merged');
-  assert.throws(() => nextStage('merged'), /close/);
-  assert.throws(() => nextStage('nope'), /unknown stage/);
-});
+## Concepts and domain
+- D-1: An order is closed when it was invoiced
+- D-2 (assumed): Closed orders stay closed
 
-test('approve records the approval and moves on; move records the reason', () => {
-  const s0 = newState({ id: 7, type: 'User Story', title: 'T', url: 'u', now: T0 });
-  const s1 = approve(s0, { note: 'looks right', now: '2026-12-01T11:00:00Z' });
-  assert.equal(s1.stage, 'spec');
-  assert.deepEqual(s1.approvals, [{ stage: 'intake', at: '2026-12-01T11:00:00Z', note: 'looks right' }]);
-  const s2 = move(s1, { to: 'build', reason: 'review asked for a change', now: '2026-12-01T12:00:00Z' });
-  assert.deepEqual(s2.moves[0], { from: 'spec', to: 'build', at: '2026-12-01T12:00:00Z', reason: 'review asked for a change' });
-  assert.equal(s0.stage, 'intake', 'state is not mutated');
-});
+## Behaviour
+- B-1: Given an open order, when the list opens, then it is shown
 
-test('journal entries round-trip', () => {
-  const md = '# Storyline\n'
-    + journalEntry({ now: T0, stage: 'spec', kind: 'decision', text: 'Use the snapshot API.\n\n- PD id\n- machine id' })
-    + journalEntry({ now: '2026-12-02T09:00:00Z', stage: 'build', text: 'Added the reader.' });
-  assert.deepEqual(parseJournal(md), [
-    { at: T0, stage: 'spec', kind: 'decision', text: 'Use the snapshot API.\n\n- PD id\n- machine id' },
-    { at: '2026-12-02T09:00:00Z', stage: 'build', kind: 'note', text: 'Added the reader.' },
-  ]);
-  assert.throws(() => journalEntry({ now: T0, stage: 'spec', text: '  ' }), /empty/);
-});
+## UI
+| Point | Where and when | What the user sees or does |
+|---|---|---|
+| UI-1 | Orders, none yet | text "No orders yet" |
 
-test('slugify, durations, templates', () => {
-  assert.equal(slugify('Transfer of related CLPS data along with MCS'), 'transfer-of-related-clps-data-along-with');
-  assert.equal(slugify('Über-Größe: 50% off!'), 'uber-grosse-50-off');
-  assert.equal(parseDuration('30d'), 30 * 86400e3);
-  assert.equal(parseDuration('2w'), 14 * 86400e3);
-  assert.throws(() => parseDuration('soon'), /duration/);
-  assert.equal(fillTemplate('-w /ws/{worktreeRel} {missing}', { worktreeRel: '.worktrees/1-a' }), '-w /ws/.worktrees/1-a {missing}');
-});
+## Testing
+- B-1: endpoint tests`;
 
-test('planClean closes merged, lists stale, purges old archives', () => {
-  const plan = planClean({
-    now: '2026-12-31T00:00:00Z',
-    olderThanMs: parseDuration('30d'),
-    items: [
-      { id: 1, stage: 'merged', updatedAt: '2026-12-30T00:00:00Z' },
-      { id: 2, stage: 'build', updatedAt: '2026-10-01T00:00:00Z' },
-      { id: 3, stage: 'review', updatedAt: '2026-12-29T00:00:00Z' },
-    ],
-    archives: [{ name: '9-2026-10-01', archivedAt: '2026-10-01T00:00:00Z' }, { name: '8-2026-12-20', archivedAt: '2026-12-20T00:00:00Z' }],
-  });
-  assert.deepEqual(plan.close, [1]);
-  assert.deepEqual(plan.stale.map((s) => s.id), [2]);
-  assert.deepEqual(plan.purge, ['9-2026-10-01']);
-});
+const known = { concepts: 'known', domain: 'known', behaviour: 'known', ui: 'known', architecture: 'none' };
+function agreed(text = TEXT) {
+  const item = m.newItem('1', 'Orders');
+  for (const [a, level] of Object.entries(known)) item.aspects[a] = { level };
+  m.applyAgreement(item, text);
+  m.confirm(item);
+  return item;
+}
+const ticket = (item, covers, state = 'todo', more = {}) => {
+  const t = { key: m.nextKey(item), title: 'x', covers: Object.fromEntries(covers.map((id) => [id, item.points[id].rev])), after: [], state, ...more };
+  item.tickets.push(t);
+  return t;
+};
+const finish = (item, t) => { if (t.state !== 'doing' || t.again) m.setTicketState(item, t, 'doing'); m.setTicketState(item, t, 'done'); };
+const pass = (item, ...ids) => { for (const id of ids) m.setResult(item, id, { result: 'pass', how: 'test' }); };
+const change = (text, a, b) => { assert.ok(text.includes(a), a); return text.replace(a, b); };
 
-// ---------- end to end, against a throwaway repo with a bare "origin" ----------
-
-function sh(cmd, args, cwd) {
-  const r = spawnSync(cmd, args, { cwd, encoding: 'utf8' });
-  assert.equal(r.status, 0, `${cmd} ${args.join(' ')}: ${r.stderr}`);
-  return r.stdout.trim();
+function delivered() {
+  const item = agreed();
+  finish(item, ticket(item, ['D-1', 'D-2', 'B-1']));
+  finish(item, ticket(item, ['UI-1']));
+  pass(item, 'D-1', 'D-2', 'B-1', 'UI-1');
+  item.stage = 'deliver';
+  return item;
 }
 
-test('flow: approve, log, worktree, close across a real git repo', () => {
-  const tmp = mkdtempSync(join(tmpdir(), 'engineeringflow-'));
-  try {
-    const origin = join(tmp, 'origin.git');
-    const repo = join(tmp, 'Repo');
-    const home = join(tmp, 'home');
-    sh('git', ['init', '--bare', '-b', 'main', origin], tmp);
-    sh('git', ['init', '-b', 'main', repo], tmp);
-    sh('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '--allow-empty', '-m', 'init'], repo);
-    sh('git', ['remote', 'add', 'origin', origin], repo);
-    sh('git', ['push', 'origin', 'main'], repo);
-    mkdirSync(join(repo, '.claude'));
-    writeFileSync(join(repo, '.claude', 'engineeringflow.json'), JSON.stringify({ copyIntoWorktree: ['.claude/extra.txt'] }));
-    writeFileSync(join(repo, '.claude', 'extra.txt'), 'copied');
+// ---------- the agreement ----------
 
-    const flow = (...args) => {
-      const r = spawnSync(process.execPath, [FLOW, ...args], { cwd: repo, encoding: 'utf8', env: { ...process.env, ENGINEERINGFLOW_HOME: home } });
-      return { code: r.status, out: r.stdout ? JSON.parse(r.stdout) : null, err: r.stderr };
-    };
+test('points are read from lists and tables, and Testing defines none', () => {
+  const { found } = m.parseAgreement(TEXT);
+  assert.deepEqual([...found.keys()], ['D-1', 'D-2', 'B-1', 'UI-1']);
+  assert.equal(found.get('UI-1').text, 'Orders, none yet → text "No orders yet"');
+  assert.equal(found.get('D-2').flag, 'assumed');
+});
 
-    // Seed a record as "start" would (start itself needs Azure DevOps).
-    const dir = join(home, 'Repo', 'items', '42');
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, 'state.json'), JSON.stringify(newState({ id: 42, type: 'Bug', title: 'Fix the axis chart', url: 'u', now: T0 })));
-    writeFileSync(join(dir, 'journal.md'), '# Storyline\n');
+test('a point that could be overlooked is refused', () => {
+  assert.throws(() => m.parseAgreement('- B-1 without a colon'), /with the colon/);
+  assert.throws(() => m.parseAgreement('- B-1: a\n- B-1: b'), /twice/);
+  assert.throws(() => m.parseAgreement('- B-1: a\n  - and also this'), /list below it/);
+  assert.equal(m.parseAgreement('- **B-1:** a\n  goes on').found.get('B-1').text, 'a goes on');
+});
 
-    assert.equal(flow('approve', '42', '--note', 'understood').out.stage, 'spec');
-    assert.equal(flow('log', '42', '--text', 'Chose the cached reader.', '--kind', 'decision').code, 0);
-    assert.match(flow('log', '42', '--text', 'x', '--kind', 'bogus').err, /--kind/);
-
-    const wt = flow('worktree', '42').out;
-    assert.equal(wt.branch, 'wi/42-fix-the-axis-chart');
-    assert.ok(existsSync(join(wt.worktree, '.git')));
-    assert.equal(readFileSync(join(wt.worktree, '.claude', 'extra.txt'), 'utf8'), 'copied');
-    assert.equal(flow('worktree', '42').out.created, false, 'second call reuses it');
-
-    // Works from inside the worktree too: state is central, not per checkout.
-    const fromWt = spawnSync(process.execPath, [FLOW, 'status'], { cwd: wt.worktree, encoding: 'utf8', env: { ...process.env, ENGINEERINGFLOW_HOME: home } });
-    assert.equal(JSON.parse(fromWt.stdout).items[0].stage, 'spec');
-
-    const shown = flow('show', '42').out;
-    assert.deepEqual(shown.journalTail.map((e) => e.kind), ['approval', 'decision', 'note']);
-
-    assert.match(flow('close', '42').err, /not merged/);
-    assert.equal(flow('move', '42', 'merged', '--reason', 'test').out.stage, 'merged');
-    const dryRun = flow('close', '42');
-    assert.equal(dryRun.code, 0, dryRun.err);
-    const dry = dryRun.out;
-    assert.equal(dry.dryRun, true);
-    assert.ok(existsSync(wt.worktree), 'dry run touches nothing');
-
-    const closed = flow('close', '42', '--yes').out;
-    assert.equal(closed.closed, true);
-    assert.ok(!existsSync(wt.worktree), 'worktree removed');
-    assert.ok(!existsSync(dir), 'record moved to the archive');
-    assert.equal(flow('status').out.items.length, 0);
-    assert.equal(flow('clean').out.dryRun, true);
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
+test('what looks like a point but is not read as one is named, and good texts give no warning', () => {
+  assert.deepEqual(m.overlooked(TEXT), []);
+  assert.deepEqual(m.overlooked('**Goal**: g\n**Left out**: l\n\n## UI\nThe list.\n### Orders\n- UI-1: x'), []);
+  for (const line of ['  - B-1: a', '1. B-1: a', '| `B-1` | a |', 'B-1: a', '- [ ] B-1: a', '### B-1: a', '- (B-1) a']) {
+    assert.match(m.overlooked(`**Goal:** g\n**Left out:** l\n\n## Behaviour\n${line}\n- B-2: b`).join(), /"[^"]*B-1[^"]*" is not read as a point/, line);
   }
+  assert.equal(m.parseAgreement('- B-1: a\nB-2: b').found.get('B-1').text, 'a');
+  assert.deepEqual([...m.parseAgreement('- B-1: a\n\n## Testing\nas in\n#123 does it\n- B-1: by a test').found.keys()], ['B-1']);
 });
 
-// ---------- UI gates ----------
-
-const CONTRACT = '# UI contract\n\n| Id | Element | Rule | Tags |\n|---|---|---|---|\n| UI-1 | Upload button | UI.md: toolbar action | |\n| UI-2 | Empty state | new pattern: none fits | visual |\n';
-
-test('uiContractRows reads UI-<n> rows and ignores placeholders', () => {
-  assert.deepEqual(uiContractRows(CONTRACT), ['UI-1', 'UI-2']);
-  assert.deepEqual(uiContractRows('| UI-5 `visual` | id cell with a tag |'), ['UI-5']);
-  assert.deepEqual(uiContractRows('| UI-3 | a |\n| UI-3 | again |\n|  UI-12  | b |'), ['UI-3', 'UI-12']);
-  assert.deepEqual(uiContractRows('| UI-<n> | template row |\nSee UI-4 in prose.'), []);
+test('before it is agreed, a point changes freely; afterwards it needs a reason and gets a revision', () => {
+  const item = m.newItem('1', 'x');
+  m.applyAgreement(item, '- B-1: a\n- B-2: b');
+  m.applyAgreement(item, '- B-1: c');
+  assert.deepEqual(Object.keys(item.points), ['B-1']);
+  m.confirm(item);
+  assert.throws(() => m.applyAgreement(item, '- B-1: d'), /--because/);
+  assert.throws(() => m.applyAgreement(item, '- B-7: d'), /B-1 is missing/);
+  assert.equal(item.points['B-1'].text, 'c', 'a refused text changes nothing');
+  const r = m.applyAgreement(item, '- B-1: d', { because: 'wrong' });
+  assert.equal(r.text, '- B-1 r2: d');
+  assert.deepEqual([item.changes[0].was, item.changes[0].now, item.changes[0].to], ['c', 'd', 2]);
 });
 
-test('uiResultFailures: passing rows pass; failures, empty results and console errors do not', () => {
-  assert.deepEqual(uiResultFailures({ rows: [{ id: 'UI-1', status: 'pass' }, { id: 'UI-2', ok: true }] }), []);
-  assert.match(uiResultFailures({ rows: [{ id: 'UI-1', status: 'fail', error: 'no button' }] })[0], /UI-1: fail \(no button\)/);
-  assert.match(uiResultFailures({ rows: [] })[0], /no rows/);
-  assert.match(uiResultFailures({ rows: [{ id: 'UI-1', status: 'pass' }], consoleErrors: ['boom'] })[0], /console/);
-  assert.match(uiResultFailures({ results: [{ id: 'UI-1', pass: false }] })[0], /UI-1/);
-  assert.match(uiResultFailures([])[0], /not a JSON object/);
+test('better wording keeps the revision', () => {
+  const item = agreed();
+  m.applyAgreement(item, change(TEXT, 'it is shown', 'the list shows it'), { wording: ['B-1'] });
+  assert.equal(item.points['B-1'].rev, 1);
+  assert.equal(item.changes.length, 0);
 });
 
-test('uiGate: only UI items are gated, at spec and verify', () => {
-  const at = (stage, ui = true) => ({ ...newState({ id: 1, type: 'Bug', title: 'T', url: 'u', now: T0 }), stage, ui });
-  const pass = { rows: [{ id: 'UI-1', status: 'pass' }] };
-  assert.equal(uiGate(at('spec', false)), null, 'non-UI item is not gated');
-  assert.match(uiGate(at('spec')), /ui-contract\.md/);
-  assert.match(uiGate(at('spec'), { contract: '| UI-<n> | x |' }), /no UI-<n> rows/);
-  assert.equal(uiGate(at('spec'), { contract: CONTRACT }), null);
-  assert.equal(uiGate(at('build')), null, 'build is not gated');
-  assert.match(uiGate(at('verify')), /no ui\/result\.json/);
-  assert.match(uiGate(at('verify'), { result: { parseError: 'bad' } }), /unreadable/);
-  assert.match(uiGate(at('verify'), { result: { rows: [{ id: 'UI-1', status: 'fail' }] } }), /failures: UI-1/);
-  assert.equal(uiGate(at('verify'), { result: pass }), null);
-  assert.equal(uiGate(at('verify'), { acceptGap: 'German copy pending translation' }), null);
-  assert.match(uiGate(at('verify'), { acceptGap: '  ' }), /needs a reason/);
-  assert.match(uiGate(at('spec'), { contract: CONTRACT, acceptGap: 'x' }), /only applies when leaving verify/);
+test('a change that is dropped before it is confirmed leaves nothing behind', () => {
+  const item = delivered();
+  m.applyAgreement(item, change(TEXT, 'it is shown', 'it is shown first'), { because: 'review' });
+  assert.equal(item.stage, 'shape');
+  m.applyAgreement(item, TEXT);
+  assert.equal(item.points['B-1'].rev, 1);
+  assert.equal(item.changes.length, 0);
+  m.confirm(item);
+  item.stage = 'build';
+  assert.deepEqual(m.blockers(item, 'done'), []);
 });
 
-test('flow: set --ui and the approve gates refuse and allow', () => {
-  const tmp = mkdtempSync(join(tmpdir(), 'engineeringflow-ui-'));
-  try {
-    const repo = join(tmp, 'Repo');
-    const home = join(tmp, 'home');
-    sh('git', ['init', '-b', 'main', repo], tmp);
-    const flow = (...args) => {
-      const r = spawnSync(process.execPath, [FLOW, ...args], { cwd: repo, encoding: 'utf8', env: { ...process.env, ENGINEERINGFLOW_HOME: home } });
-      return { code: r.status, out: r.stdout ? JSON.parse(r.stdout) : null, err: r.stderr };
-    };
-    const dir = join(home, 'Repo', 'items', '7');
-    mkdirSync(join(dir, 'ui'), { recursive: true });
-    writeFileSync(join(dir, 'state.json'), JSON.stringify({ ...newState({ id: 7, type: 'User Story', title: 'Upload AST', url: 'u', now: T0 }), stage: 'spec' }));
-    writeFileSync(join(dir, 'journal.md'), '# Storyline\n');
+test('several edits of one open change are one revision', () => {
+  const item = agreed();
+  m.applyAgreement(item, change(TEXT, 'it is shown', 'x'), { because: 'one' });
+  m.applyAgreement(item, change(TEXT, 'it is shown', 'y'));
+  assert.equal(item.points['B-1'].rev, 2);
+  assert.deepEqual(item.changes.map((c) => [c.was, c.now]), [['Given an open order, when the list opens, then it is shown', 'Given an open order, when the list opens, then y']]);
+});
 
-    assert.match(flow('set', '7', '--ui', 'yes').err, /--ui expects true or false/);
-    assert.equal(flow('set', '7', '--ui', 'true').out.ui, true);
-    assert.equal(flow('show', '7').out.files.uiContract.exists, false);
+test('the third change of a point opens its aspect again', () => {
+  const item = agreed('- B-1: a');
+  for (const x of ['b', 'c']) { m.applyAgreement(item, `- B-1: ${x}`, { because: 'r' }); m.confirm(item); }
+  assert.deepEqual(m.openAspects(item), []);
+  m.applyAgreement(item, '- B-1: d', { because: 'r' });
+  assert.deepEqual(m.openAspects(item), ['behaviour']);
+});
 
-    // spec: refused without a contract, and with a contract without rows; allowed with one.
-    const noContract = flow('approve', '7', '--note', 'ok');
-    assert.equal(noContract.code, 1);
-    assert.match(noContract.err, /cannot approve spec: .*ui-contract\.md/);
-    writeFileSync(join(dir, 'ui-contract.md'), '| UI-<n> | template |\n');
-    assert.match(flow('approve', '7').err, /no UI-<n> rows/);
-    writeFileSync(join(dir, 'ui-contract.md'), CONTRACT);
-    assert.equal(flow('approve', '7', '--note', 'contract and mock approved').out.stage, 'build');
-    assert.equal(flow('approve', '7').out.stage, 'verify');
+// ---------- stepping back ----------
 
-    // verify: refused without a result and with a failure; allowed when it passes.
-    assert.match(flow('approve', '7').err, /no ui\/result\.json/);
-    writeFileSync(join(dir, 'ui', 'result.json'), JSON.stringify({ rows: [{ id: 'UI-1', status: 'fail' }] }));
-    assert.match(flow('approve', '7').err, /failures: UI-1/);
-    writeFileSync(join(dir, 'ui', 'result.json'), '{not json');
-    assert.match(flow('approve', '7').err, /unreadable/);
-    writeFileSync(join(dir, 'ui', 'result.json'), JSON.stringify({ rows: [{ id: 'UI-1', status: 'pass' }] }));
-    assert.equal(flow('approve', '7', '--note', 'checked by hand').out.stage, 'pr');
+test('a changed point outdates only what is linked to it', () => {
+  const item = delivered();
+  m.applyAgreement(item, change(TEXT, 'it is shown', 'it is shown first'), { because: 'review' });
+  m.confirm(item);
+  assert.deepEqual(m.uncovered(item), ['B-1']);
+  assert.deepEqual(m.unproven(item), ['B-1']);
+  assert.match(m.blockers(item, 'build')[0], /no ticket covers B-1 r2/);
+  finish(item, ticket(item, ['B-1']));
+  assert.deepEqual(m.blockers(item, 'deliver'), []);
+  assert.match(m.blockers(item, 'done')[0], /B-1 r2 \(outdated\)/);
+  pass(item, 'B-1');
+  assert.deepEqual(m.blockers(item, 'done'), []);
+  assert.equal(item.tickets[0].covers['B-1'], 1, 'a done ticket is history');
+});
 
-    // --accept-gap lets a failing verify through and is logged as a decision.
-    assert.equal(flow('move', '7', 'verify', '--reason', 'retest').code, 0);
-    writeFileSync(join(dir, 'ui', 'result.json'), JSON.stringify({ rows: [{ id: 'UI-1', status: 'fail' }] }));
-    assert.equal(flow('approve', '7', '--accept-gap', 'x').out.stage, 'pr');
-    const journalMd = readFileSync(join(dir, 'journal.md'), 'utf8');
-    assert.match(journalMd, /verify · decision\n\nAccepted a known UI gap to leave verify: x/);
-    assert.match(flow('approve', '7', '--accept-gap', 'y').err, /only applies when leaving verify/, 'not at pr');
+test('a ticket in progress follows the new revision and starts with its test again', () => {
+  const item = agreed();
+  const t = ticket(item, ['B-1'], 'doing');
+  m.applyAgreement(item, change(TEXT, 'it is shown', 'x'), { because: 'r' });
+  m.confirm(item);
+  assert.deepEqual([t.covers['B-1'], t.again], [2, ['B-1']]);
+  assert.throws(() => m.setTicketState(item, t, 'done'), /Start with its test again/);
+  finish(item, t);
+  assert.equal(t.state, 'done');
+});
 
-    // A non-UI item is not gated.
-    assert.equal(flow('set', '7', '--ui', 'false').out.ui, false);
-    assert.equal(flow('move', '7', 'verify', '--reason', 'retest').code, 0);
-    rmSync(join(dir, 'ui', 'result.json'));
-    assert.equal(flow('approve', '7').out.stage, 'pr');
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
+test('a withdrawn point needs nothing if it was never built, and a removal if it was', () => {
+  const withdrawn = change(TEXT, '- B-1:', '- B-1 (withdrawn):');
+  const early = agreed();
+  const t = ticket(early, ['B-1']);
+  m.applyAgreement(early, withdrawn, { because: 'not wanted' });
+  m.confirm(early);
+  assert.ok(!m.needed(early).includes('B-1'));
+  assert.deepEqual(t.covers, {});
+  const late = delivered();
+  m.applyAgreement(late, withdrawn, { because: 'not wanted' });
+  m.confirm(late);
+  assert.deepEqual(m.uncovered(late), ['B-1']);
+  assert.deepEqual(m.unproven(late), ['B-1']);
+});
+
+test('a small piece has no tickets: a change opens the work item itself again', () => {
+  const item = agreed('- B-1: a\n- B-2: b');
+  m.buildAsOnePiece(item);
+  finish(item, item.tickets[0]);
+  pass(item, 'B-1', 'B-2');
+  item.stage = 'deliver';
+  m.applyAgreement(item, '- B-1: a\n- B-2: c', { because: 'r' });
+  m.confirm(item);
+  assert.equal(item.tickets.length, 1);
+  assert.equal(item.tickets[0].state, 'doing');
+  finish(item, item.tickets[0]);
+  assert.deepEqual(m.unproven(item), ['B-2'], 'the check of B-1 stays valid');
+});
+
+test('a code fix outdates the checks of the points it touches, and makes no ticket', () => {
+  const item = delivered();
+  const f = m.addFinding(item, { from: 'comment', text: 'null check', touches: ['B-1'], thread: '31' });
+  assert.equal(item.stage, 'build');
+  assert.match(m.blockers(item, 'deliver')[0], /open findings: F1/);
+  m.closeFinding(item, f.id, { fixed: 'commit abc', touches: ['UI-1'] });
+  assert.deepEqual(m.unproven(item), ['B-1', 'UI-1']);
+  assert.equal(item.tickets.length, 2);
+});
+
+test('a failed check opens a finding, and a pass or an accepted gap closes it', () => {
+  const item = delivered();
+  const f = m.setResult(item, 'UI-1', { result: 'fail', how: 'shows an empty table' });
+  assert.equal(f.state, 'open');
+  assert.equal(m.setResult(item, 'UI-1', { result: 'fail', how: 'still' }), f, 'no second one');
+  pass(item, 'UI-1');
+  assert.equal(f.state, 'fixed');
+  m.setResult(item, 'UI-1', { result: 'not-checked', how: 'no device' });
+  assert.deepEqual(m.unproven(item), ['UI-1'], 'nobody accepted that yet');
+  m.setResult(item, 'UI-1', { result: 'not-checked', how: 'no device', accepted: 'rare' });
+  assert.deepEqual(m.unproven(item), []);
+});
+
+test('an open ticket keeps the work out of deliver, also when an older one covers its point', () => {
+  const item = delivered();
+  item.stage = 'build';
+  ticket(item, ['B-1']);
+  assert.match(m.blockers(item, 'deliver')[0], /tickets not done: T3/);
+});
+
+test('a changed story has to be looked at before the work goes on', () => {
+  const item = delivered();
+  item.storyChanged = true;
+  assert.match(m.blockers(item, 'done').join(), /story was changed/);
+});
+
+test('done tickets, waiting tickets and tickets of others are left alone', () => {
+  const item = agreed();
+  const a = ticket(item, ['B-1']);
+  const b = ticket(item, ['UI-1'], 'todo', { after: ['T1'] });
+  assert.throws(() => m.setTicketState(item, b, 'doing'), /waits for T1/);
+  finish(item, a);
+  assert.throws(() => m.setTicketState(item, a, 'doing'), /gets a new ticket/);
+  b.board = { other: 'x@y' };
+  assert.throws(() => m.setTicketState(item, b, 'doing'), /taken by x@y/);
+});
+
+// ---------- texts and what is sent ----------
+
+test('a ticket text carries what it covers, and can be read back', () => {
+  const t = { covers: { 'B-1': 1, 'UI-1': 2 } };
+  const body = '**Delivers:** a\n\n**Notes:** b';
+  const text = m.ticketText(t, body);
+  assert.equal(text, '**Delivers:** a\n\n**Covers:** B-1, UI-1 r2\n\n**Notes:** b');
+  assert.deepEqual(m.readCovers(text), t.covers);
+  assert.equal(m.withoutCovers(text), body);
+});
+
+test('the pull request text shows every point, and never more than Azure DevOps accepts', () => {
+  const item = delivered();
+  m.setResult(item, 'UI-1', { result: 'not-checked', how: 'no device', accepted: 'rare' });
+  const text = m.prText(item, { pr: '## What and why\nx' });
+  assert.match(text, /\| UI-1 \| Orders, none yet → text "No orders yet" \| not checked \| no device; accepted: rare \|/);
+  item.board = { spec: { id: 7 } };
+  assert.match(m.prText(item, { pr: 'x' }), /agreed points: #7\)[\s\S]*\| B-1 \| pass \| test \|/);
+  const big = agreed(Array.from({ length: 60 }, (_, i) => `- B-${i + 1}: ${'word '.repeat(30)}`).join('\n'));
+  big.board = { spec: { id: 7 } };
+  finish(big, ticket(big, Object.keys(big.points)));
+  for (const id of Object.keys(big.points)) m.setResult(big, id, { result: 'pass', how: 'a long explanation '.repeat(10) });
+  m.setResult(big, 'B-9', { result: 'fail', how: 'x', accepted: 'later' });
+  const short = m.prText(big, { pr: 'y'.repeat(2000) });
+  assert.ok(short.length <= m.PR_LIMIT);
+  assert.match(short, /\| B-9 \| fail/);
+});
+
+const sent = (item, docs) => { for (const [k, v] of Object.entries(docs)) { const t = item.tickets.find((x) => x.key === k); if (t) t.board = { id: 50, is: t.state, title: t.title, sent: m.hash(m.ticketText(t, v)), after: [...t.after] }; } };
+const ops = (item, docs) => m.pending(item, docs).map((o) => o.op);
+
+test('an assumption is marked in the pull request, and there is room for the number of a new spec', () => {
+  const item = agreed();
+  assert.match(m.prText(item, { pr: 'Why' }), /\| D-2 \| \(assumed\) Closed orders/);
+  item.board = {};
+  item.tickets.push({ key: 'T1', title: 'x', covers: {}, after: [], state: 'todo' });
+  const before = m.prLimit(item);
+  item.board.spec = { id: 123456789 };
+  assert.ok(m.prLimit(item) - before >= ' (agreed points: #123456789)'.length);
+});
+
+test('after a change, the next step follows from what has to be built again', () => {
+  const small = agreed();
+  m.buildAsOnePiece(small);
+  Object.assign(small.tickets[0], { state: 'done' });
+  small.stage = 'build';
+  m.applyAgreement(small, TEXT.replace('then it is shown', 'then it is bold'), { because: 'x' });
+  assert.match(m.nextStep(small, { story: 's', agreement: 'a' }), /confirm the agreement, then: stage build$/);
+});
+
+test('text in angle brackets is still there in the pull request', () => {
+  const item = agreed(TEXT.replace('then it is shown', 'then it shows <half-year start> and `<b>`'));
+  item.board = { spec: undefined };
+  assert.match(m.prText(item, { pr: 'Why' }), /&lt;half-year start> and `<b>`/);
+});
+
+test('nothing waits without a board, and a plan waits only once it is approved', () => {
+  const item = agreed();
+  const docs = { agreement: TEXT, T1: 'a' };
+  ticket(item, ['B-1']);
+  item.stage = 'plan';
+  assert.deepEqual(ops(item, docs), []);
+  item.board = { id: 1, is: 'todo', want: 'doing' };
+  assert.deepEqual(ops(item, docs), ['state-story']);
+  item.stage = 'build';
+  item.tickets[0].state = 'doing';
+  assert.deepEqual(ops(item, docs), ['state-story', 'create-spec', 'create-ticket', 'state-ticket']);
+});
+
+test('while an agreed point is not built, the open pull request is a draft', () => {
+  const item = delivered();
+  const docs = { agreement: TEXT, pr: 'x', T1: 'a', T2: 'b' };
+  item.board = { id: 1, is: 'doing', want: 'doing', mine: true, spec: { id: 7, sent: m.hash(TEXT) } };
+  sent(item, docs);
+  item.pr = { id: 9, draft: false, sent: m.hash(m.prText(item, docs)) };
+  assert.deepEqual(ops(item, docs), []);
+
+  docs.agreement = m.applyAgreement(item, change(TEXT, 'it is shown', 'x'), { because: 'review' }).text;
+  m.confirm(item);
+  ticket(item, ['B-1'], 'doing');
+  docs.T3 = 'c';
+  item.stage = 'build';
+  assert.deepEqual(ops(item, docs), ['update-spec', 'change', 'create-ticket', 'state-ticket', 'pr-draft']);
+
+  item.changes[0].sent = true;
+  item.board.spec.sent = m.hash(docs.agreement);
+  finish(item, item.tickets[2]);
+  sent(item, docs);
+  Object.assign(item.pr, { draft: true, held: true });
+  assert.deepEqual(ops(item, docs), []);
+  pass(item, 'B-1');
+  item.stage = 'deliver';
+  assert.deepEqual(ops(item, docs), ['pr-update', 'pr-ready']);
+});
+
+test('a ticket that is open again during deliver is the next step, and a draft of somebody else is named', () => {
+  const item = delivered();
+  item.board = { id: 1, is: 'doing', want: 'doing', mine: true };
+  const docs = { story: 's', agreement: TEXT, pr: 'x' };
+  assert.match(m.nextStep(item, docs), /raise the pull request/);
+  item.tickets[0].state = 'doing';
+  assert.match(m.nextStep(item, docs), /continue T1/);
+  item.tickets[0].board = { id: 5, other: 'ana@example.test' };
+  assert.match(m.nextStep(item, docs), /taken/);
+  item.tickets[0].state = 'done';
+  item.pr = { id: 9, draft: true };
+  assert.match(m.nextStep(item, docs), /is a draft/);
+});
+
+test('the question names what changes: the order of tickets and the title of the pull request', () => {
+  const item = delivered();
+  item.title = 'New name';
+  const docs = { agreement: TEXT, pr: 'x', T1: 'a', T2: 'b' };
+  item.board = { id: 1, is: 'doing', want: 'doing', mine: true };
+  item.pr = { id: 9, draft: false, title: 'Old name #1', sent: 'old' };
+  item.tickets[1].state = 'todo';
+  item.tickets[1].after = ['T1'];
+  item.tickets[1].board = { id: 6, after: [], title: item.tickets[1].title, is: 'todo' };
+  const named = () => m.pending(item, docs).map((o) => o.label).join('; ');
+  assert.match(named(), /the order of T2 \(after T1\)/);
+  item.tickets[1].state = 'done';
+  assert.match(named(), /the new text and title "New name #\d+" of pull request 9/);
+});
+
+test('a pull request is not raised before every point has a valid result', () => {
+  const item = delivered();
+  item.board = { id: 1, is: 'doing', want: 'doing', mine: true };
+  const docs = { agreement: TEXT, pr: 'x', T1: 'a', T2: 'b' };
+  assert.ok(ops(item, docs).includes('pr-create'));
+  item.results['B-1'].rev = 0;
+  assert.ok(!ops(item, docs).includes('pr-create'));
+});
+
+test('only publish and merge send something, and a mistyped option is refused', () => {
+  for (const [words, yes] of [['publish 5', true], ['publish 5 --push', true], ['merge --strategy squash', true], ['publish 5 --preview', false], ['stage done', false], ['reply 3 --state fixed', false]]) {
+    assert.equal(sends(parseFlowArgs(words.split(' '))), yes, words);
+  }
+  assert.throws(() => parseFlowArgs(['publish', '--previw']), /unknown option/);
+});
+
+// ---------- any order of events ----------
+
+test('whatever happens on the way, done is reached, and never with something outdated', () => {
+  let seed = 7;
+  const rnd = (n) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
+  const pick = (a) => a[rnd(a.length)];
+  const write = (item, edit) => {
+    const lines = Object.entries(item.points).map(([id, p]) => [id, p.withdrawn ? ' (withdrawn)' : '', p.text]);
+    edit(lines);
+    m.applyAgreement(item, lines.map(([id, flag, text]) => `- ${id}${flag}: ${text}`).join('\n'), { because: 'r' });
+  };
+  let n = 0;
+  const disturb = (item) => pick([
+    () => write(item, (l) => { pick(l)[2] = `text ${n++}`; }),
+    () => write(item, (l) => { pick(l)[1] = ' (withdrawn)'; }),
+    () => write(item, (l) => { l.push([`B-${l.length + 1}`, '', `new ${n++}`]); }),
+    () => { if (['build', 'deliver'].includes(item.stage)) m.addFinding(item, { from: 'comment', text: 'x', touches: [pick(Object.keys(item.points))] }); },
+    () => { item.storyChanged = true; },
+    () => { if (item.stage === 'build') item.stage = 'plan'; },
+  ])();
+  const go = (item, stage) => { assert.deepEqual(m.blockers(item, stage), [], stage); item.stage = stage; };
+  const forward = (item) => { // what the skills tell the agent to do next
+    if (item.storyChanged) { delete item.storyChanged; return; }
+    if (item.stage === 'shape') {
+      for (const a of m.openAspects(item)) item.aspects[a].settled = true;
+      if (!m.needed(item).length) write(item, (l) => l.push([`B-${l.length + 1}`, '', `new ${n++}`]));
+      m.confirm(item);
+      if (!m.active(item).length && rnd(3) === 0) { m.buildAsOnePiece(item); go(item, 'build'); } else go(item, 'plan');
+    } else if (item.stage === 'plan') {
+      if (m.uncovered(item).length) ticket(item, m.uncovered(item).slice(0, 1 + rnd(2))); else go(item, 'build');
+    } else if (item.stage === 'build') {
+      const [f] = m.openFindings(item);
+      const t = m.nextTicket(item);
+      if (f) m.closeFinding(item, f.id, { fixed: 'x' });
+      else if (t && (t.state === 'todo' || t.again)) m.setTicketState(item, t, 'doing');
+      else if (t) m.setTicketState(item, t, 'done');
+      else if (m.uncovered(item).length) item.stage = 'plan';
+      else go(item, 'deliver');
+    } else if (m.unproven(item).length) m.setResult(item, m.unproven(item)[0], pick([{ result: 'pass', how: 'x' }, { result: 'pass', how: 'x' }, { result: 'fail', how: 'x' }, { result: 'fail', how: 'x', accepted: 'y' }]));
+    else go(item, 'done');
+  };
+  for (let run = 0; run < 3000; run++) {
+    const item = agreed('- B-1: a\n- B-2: b\n- UI-1: c');
+    for (let k = rnd(10); k > 0; k--) { for (let j = rnd(8); j > 0 && item.stage !== 'done'; j--) forward(item); if (item.stage !== 'done') disturb(item); }
+    for (let i = 0; item.stage !== 'done'; i++) { assert.ok(i < 300, `stuck: ${m.nextStep(item, { story: 'x', pr: 'x' })}`); forward(item); }
+    for (const id of m.needed(item)) {
+      const p = item.points[id];
+      assert.ok(item.tickets.some((t) => t.state === 'done' && t.covers[id] === p.rev), 'built');
+      assert.ok(item.results[id].rev === p.rev && item.results[id].at > (p.touched ?? 0), 'checked after the last change');
+    }
+    assert.deepEqual([m.openTickets(item), m.openFindings(item)], [[], []]);
   }
 });

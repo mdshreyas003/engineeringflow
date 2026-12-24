@@ -1,555 +1,561 @@
 #!/usr/bin/env node
-// flow: the developer's local, central record of work items in progress. Node 18+, standard library only.
-// State lives outside every repository and branch, so it survives branch switches, worktrees and sessions.
+// The engineeringflow command line: keeps the record of a work item through shape, plan, build and deliver.
+// It works on its own. After "connect", the story, spec, tickets and pull request live on Azure DevOps.
 
-import { spawnSync } from 'node:child_process';
-import {
-  appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
-} from 'node:fs';
-import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { parseArgs, parseRemote } from '../ado/lib.mjs';
+import { parseRemote } from '../ado/lib.mjs';
+import { parseFlowArgs } from './args.mjs';
 import {
-  DEFAULT_CONFIG, STAGES, STAGE_INFO, approve, checkStage, fillTemplate, journalEntry, move, newState, parseDuration,
-  parseJournal, planClean, slugify, uiGate,
-} from './flowlib.mjs';
-import { CONTEXT_STAGES, buildContext, lintCorpus, normalizeRel, searchDocs, toPosix } from '../specs/corpus.mjs';
-import { promoteItem } from '../specs/promote.mjs';
-import { startServer } from '../specs/server.mjs';
-import { ensureCorpus, loadCorpus, packKey, readPack, writePack } from '../specs/store.mjs';
+  ASPECTS, ENDED, LEVELS, REPLY_STATES, STAGES, active, addFinding, applyAgreement, blockers, buildAsOnePiece, changeText, closeFinding, confirm,
+  coversText, label, labels, needed, newItem, nextKey, nextStep, openAspects, openTickets, overlooked, ownTicket, pending, prLimit, prText, resultState, setResult, setTicketState, ticketText, uncovered, unbuilt, withoutCovers,
+} from './model.mjs';
+import {
+  baseOf, currentId, docName, fingerprint, git, hasItem, listItems, lock, named, nextLocalId, openRepo, readConfig, readDoc, readDocs, readItem, remember, root, saveConfig, saveDoc, saveItem, toPush, wasAsked,
+} from './store.mjs';
 
-const HERE = dirname(fileURLToPath(import.meta.url));
-const ADO = join(HERE, '..', 'ado', 'ado.mjs');
+const HELP = `Usage: node <plugin>/tools/flow/flow.mjs <command> [<id>] [args]
+<id> may be left out on the branch wi/<id>-..., or when only one work item is open.
+Texts come from standard input (or --file <path>).
 
-const HELP = `Usage: node <plugin>/tools/flow/flow.mjs <command> [args] [options]
+Anywhere
+  status [<id>]                 Stage, points, tickets, what is next, and how to work in this mode.
+  list                          All work items of this repo.
+  start <id> [--claim]          Begin or continue. On a board: reads the story. --claim takes it over from someone else.
+  start [<id>] --title <t> < story       Without a board: a new record; without <id> it gets the next number.
+  read [<id>] <story|agreement|pr|changes|findings|T1>
+  write [<id>] <story|agreement|pr|T1> < text
+  stage [<id>] <shape|plan|build|deliver|done>
+  cancel [<id>] --because "<reason>"
 
-The developer's local record of each work item: stage, approvals, journal (the storyline), spec draft,
-verification notes and screenshots. Kept in $ENGINEERINGFLOW_HOME (default ~/.engineeringflow), never in a branch.
+Shape
+  aspects [<id>] concepts=known domain=research behaviour=agree ui=none architecture=known
+  settle [<id>] <aspect> [--explained "<the developer's own words>"]    (needed after research on concepts or domain)
+  write [<id>] agreement [--because "<why it changes>"] [--wording B-2,UI-1] < text
+                                Once agreed, a changed point needs the reason, or --wording if its meaning stays the same.
 
-Stages: ${STAGES.join(' → ')}
-${STAGES.map((s) => `  ${s.padEnd(8)} ${STAGE_INFO[s]}`).join('\n')}
+Plan
+  ticket [<id>] add --title <t> [--covers B-1,UI-1] [--after T1] < text
+  ticket [<id>] T1 [--state todo|doing|done|removed] [--title <t>] [--covers ...] [--after T2|none]
 
-Overview
-  status [--all]                 Work items in progress (--all adds closed ones), with stage, branch, PR, worktree.
-  show <id>                      State, file paths and the last journal entries of one work item.
-  sync [<id>]                    Refresh PR and work item state from Azure DevOps; a completed PR moves to "merged".
+Build and deliver
+  finding [<id>] add --from <review|check|ci|merge|comment> [--touches B-1,UI-1] [--thread <n>] < text
+  finding [<id>] F1 (--fixed "<what changed>" | --declined "<why not>") [--touches ...]
+  result [<id>] <B-1> <pass|fail|not-checked> --how "<how it was checked>" [--accepted "<why the gap is fine>"]
 
-Lifecycle
-  start <id>                     Create the local record (or reopen it) and fetch the work item's context.
-  approve <id> [--note <text>] [--accept-gap <reason>]
-                                 The developer approved the current stage: record it, move to the next one.
-                                 A UI item (ui: true) leaves spec only with ui-contract.md holding UI-<n> rows,
-                                 and verify only with a passing ui/result.json, or --accept-gap (logged as a decision).
-  move <id> <stage> --reason <t> Move to any stage without approval (e.g. review → build for a change).
-  log <id> (--text <md> | --file <path|->) [--kind decision|change|test|review|note]
-                                 Append to the storyline (journal.md).
-  set <id> [--spec-task N] [--task N]... [--pr N] [--branch B]   Record ids created on Azure DevOps.
-  set <id> --ui true|false       Mark the item as touching UI (.razor): turns on the UI contract and journey gates.
+Azure DevOps
+  connect [--ticket-type Task] [--base <branch>] [--state "Task:doing=In Dev"]     disconnect
+  refresh [<id>] [--take board|mine [--because "<why>"] [--wording <ids>]]    What others changed there.
+  seen [<id>]                   The developer looked at a changed story, and the agreement still fits it.
+  comment [<id>] [T1] < text    A comment on the work item or a ticket, sent with the next publish. --drop: take back what waits.
+  review [<id>]                 The pull request: votes, checks, open comments.
+  reply [<id>] <thread> --state <${REPLY_STATES.join('|')}> < text     Sent with the next publish. --drop as above.
+  publish [<id>] [--push] [--preview]     Send what waits; --push also pushes the branch. --preview prints it all, sends nothing.
+  merge [<id>] --strategy <squash|noFastForward|rebase|rebaseMerge>      Merge the pull request and finish the board.
+publish and merge run as a command of their own, because the developer approves exactly what waits at that moment.`;
 
-Workspace
-  worktree <id> [--slug <s>]     Create the work item's git worktree and branch from origin/<base>.
-  verify <id>                    Build and test in the work item's worktree (repo config "verify").
-  storyline <id>                 Everything the PR description is written from: item, spec, journal, checks, screenshots.
-
-Spec corpus (committed under .engineering/)
-  index [--root <repo>] [--full]  Build the local .index (manifest, docs, terms, graph); --full ignores the manifest.
-  find <query...> [--area X] [--status S] [--kind K] [--limit N]
-                                 Ranked corpus search with provenance; builds the index if missing.
-  context --item <id> --stage <stage> [--bytes N]
-                                 Bounded, stage-scoped context pack with explicit omissions.
-                                 Stages: ${CONTEXT_STAGES.join(', ')}.
-  spec lint [--root <repo>] [--changed-files <list|file>] [--base <ref>]
-                                 Validate front matter, links, shipped changes, capability updates. (alias: lint)
-  promote <id> [--adr <slug>] [--title <t>] [--area <a>] [--write --note <words>]
-                                 Preview a committed change spec (and ADR draft) from the storyline;
-                                 --write needs the developer's approval in their own words.
-  serve [--root <repo>] [--port 0]  Read-only console on 127.0.0.1: items, corpus search, drift hints.
-
-Housekeeping
-  close <id> [--force] [--yes]   Archive a merged work item: remove its worktree and local branch. Dry run without --yes.
-  clean [--older-than 30d] [--yes]  Close merged items, list stale ones, purge old archives. Dry run without --yes.
-
-Repo config (optional): .claude/engineeringflow.json in the main checkout
-  baseBranch, branchPrefix, worktreeDir, copyIntoWorktree [paths], verify { argv [command, args...], cwd }
-  verify placeholders (in each argv entry and cwd): {worktree} (absolute), {worktreeRel} (from the repo root, '/'-separated, '.' for the main checkout), {repo}.
-
-Output: JSON on stdout; errors on stderr with exit 1.`;
-
-// ---------- environment ----------
-
-const now = () => new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
-const print = (v) => console.log(JSON.stringify(v, null, 2));
-
-function git(args, cwd, { allowFail = false } = {}) {
-  const r = spawnSync('git', args, { cwd, encoding: 'utf8' });
-  if (r.error) throw new Error(`Cannot run Git in ${cwd}: ${r.error.message}`);
-  if (r.status !== 0 && !allowFail) throw new Error(`git ${args.join(' ')}: ${(r.stderr || r.stdout).trim()}`);
-  return r.status === 0 ? r.stdout.trim() : null;
-}
-
-// The main checkout, also when run from inside a worktree.
-function mainRepo(cwd = process.cwd()) {
-  const common = git(['rev-parse', '--path-format=absolute', '--git-common-dir'], cwd, { allowFail: true });
-  if (!common) throw new Error('not inside a git repository');
-  return dirname(common);
-}
-
-function rootArg(args) {
-  return resolve(args.root ? String(args.root) : process.cwd());
-}
-
-function repoContext(rootOverride) {
-  const cwd = rootOverride ? resolve(rootOverride) : process.cwd();
-  let repo;
-  try {
-    repo = mainRepo(cwd);
-  } catch (err) {
-    // Spec commands may be pointed at a plain folder; the local record commands still need git.
-    if (!rootOverride) throw err;
-    repo = cwd;
-  }
-  const remote = git(['remote', 'get-url', 'origin'], repo, { allowFail: true });
-  const name = (remote && parseRemote(remote)?.repository) || basename(repo);
-  const home = resolve(process.env.ENGINEERINGFLOW_HOME || join(homedir(), '.engineeringflow'));
-  const root = join(home, name);
-  const cfgPath = join(repo, '.claude', 'engineeringflow.json');
-  const config = { ...DEFAULT_CONFIG, ...(existsSync(cfgPath) ? JSON.parse(readFileSync(cfgPath, 'utf8')) : {}) };
-  return { repo, name, root, items: join(root, 'items'), archive: join(root, 'archive'), config };
-}
-
-function needId(v) {
-  const id = Number(v);
-  if (!Number.isInteger(id) || id <= 0) throw new Error(`expected a work item id, got "${v ?? ''}"`);
-  return id;
-}
-
-const itemDir = (ctx, id) => join(ctx.items, String(id));
-const paths = (ctx, id) => {
-  const dir = itemDir(ctx, id);
-  return {
-    dir,
-    state: join(dir, 'state.json'),
-    context: join(dir, 'context.md'),
-    spec: join(dir, 'spec.md'),
-    journal: join(dir, 'journal.md'),
-    verify: join(dir, 'verify.md'),
-    pr: join(dir, 'pr.md'),
-    screenshots: join(dir, 'screenshots'),
-    uiContract: join(dir, 'ui-contract.md'),
-    uiMock: join(dir, 'ui', 'mock.html'),
-    uiJourney: join(dir, 'ui', 'journey.cjs'),
-    uiResult: join(dir, 'ui', 'result.json'),
-  };
+const TALK = `- Talk to the developer about the content. Don't mention this tool, its commands, stage rules, or paths of the plugin.`;
+const RULES = {
+  local: `How to work here (no board):
+- This record is the only place for the story and the states, so keep it true. The story comes from the developer: if it is
+  missing or unclear, ask who needs what, and why.
+- Keep tickets, findings and results up to date without asking. Leave shape and plan only after the developer said yes to it.
+- Only a push leaves this machine. Run it as a command of its own and don't ask in the chat first: the question the developer
+  gets at that moment is their approval.
+${TALK}`,
+  azure: `How to work here (Azure DevOps holds the story, the spec, the tickets and the pull request):
+- Never ask the developer for the story, a state or a file, and never mention where a draft is kept.
+- Work freely; nothing leaves this machine until publish or merge. That is the gate.
+- Leave shape only after the developer said yes to the agreement. They approve the plan at the gate.
+- At the gate, look at publish --preview yourself, say in one or two sentences what goes out and why, and run publish as a
+  command of its own. Don't ask in the chat first: the question the developer gets at that moment shows the exact texts, and
+  their answer is the approval. If they say no, ask what should change. If they want to read the texts in the chat first, end
+  your message with them and wait.
+- The developer doesn't see the output of a command. Never say that you showed something that isn't in your own message.
+${TALK}`,
 };
 
-function load(ctx, id) {
-  const p = paths(ctx, id);
-  if (!existsSync(p.state)) throw new Error(`no local record for ${id}; run "start ${id}" first`);
-  return JSON.parse(readFileSync(p.state, 'utf8'));
+const fail = (message) => { throw new Error(message); };
+// Windows PowerShell 5.1 writes files as UTF-16, and text in other encodings must not be stored damaged.
+function decode(bytes) {
+  const text = bytes[0] === 0xff && bytes[1] === 0xfe ? bytes.toString('utf16le') : bytes.toString('utf8');
+  return /[\ufffd\0]/.test(text) ? fail('the text is not UTF-8, so some characters would be lost. Write it to a file as UTF-8 and use --file <path>') : text;
 }
-
-// Write via a temp file and rename, so a parallel reader never sees half a file.
-function save(ctx, state) {
-  const p = paths(ctx, state.id);
-  mkdirSync(p.dir, { recursive: true });
-  const tmp = `${p.state}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n');
-  renameSync(tmp, p.state);
+const clean = (text) => text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').trim();
+const stdin = () => { if (process.stdin.isTTY) return ''; let bytes; try { bytes = readFileSync(0); } catch { return ''; } return decode(bytes); };
+let given = stdin;
+function input(what, args, optional = false) {
+  if (args.file) return clean(decode(readFileSync(args.file))) || fail(`${what} is empty`);
+  const text = clean(given());
+  return text || (optional ? '' : fail(`${what} comes from standard input, and it is empty`));
 }
+const list = (value) => (value === undefined ? undefined : String(value).split(/[\s,]+/).filter((x) => x && x !== 'none').filter((x) => !/^r\d+$/.test(x)));
+const board = () => import('./board.mjs');
+const isUrlAdo = (repo) => Boolean(parseRemote(repo.remote));
 
-function journal(ctx, state, kind, text) {
-  appendFileSync(paths(ctx, state.id).journal, journalEntry({ now: now(), stage: state.stage, kind, text }));
-}
+// ---------- what the developer and the agent see ----------
 
-function ado(args) {
-  const r = spawnSync(process.execPath, [ADO, ...args], { cwd: process.cwd(), encoding: 'utf8' });
-  if (r.status !== 0) throw new Error((r.stderr || r.stdout).trim().replace(/^ado: /, 'Azure DevOps: '));
-  return r.stdout;
-}
-
-// Uncommitted changes in a worktree, leaving out the files flow copied in itself.
-let COPIED = []; // repo config copyIntoWorktree, set in main()
-function worktreeInfo(state, copied = COPIED) {
-  if (!state.worktree) return null;
-  const exists = existsSync(state.worktree);
-  const norm = (p) => p.replace(/\\/g, '/').replace(/\/$/, '');
-  const own = copied.map(norm);
-  const changes = exists
-    ? (git(['status', '--porcelain', '--untracked-files=all'], state.worktree, { allowFail: true }) ?? '')
-      .split('\n').filter(Boolean).map((l) => norm(l.slice(3).replace(/^"|"$/g, '')))
-      .filter((p) => !own.some((c) => p === c || p.startsWith(`${c}/`)))
-    : [];
-  return { path: state.worktree, exists, dirty: changes.length > 0, changes: changes.slice(0, 20) };
-}
-
-const brief = (s) => ({
-  id: s.id, type: s.type, title: s.title, stage: s.stage, updatedAt: s.updatedAt,
-  branch: s.branch, pr: s.pr, specTask: s.specTask, ui: Boolean(s.ui), worktree: worktreeInfo(s),
-});
-
-function listItems(ctx) {
-  if (!existsSync(ctx.items)) return [];
-  return readdirSync(ctx.items)
-    .filter((d) => existsSync(join(ctx.items, d, 'state.json')))
-    .map((d) => JSON.parse(readFileSync(join(ctx.items, d, 'state.json'), 'utf8')));
-}
-
-// ---------- spec corpus helpers ----------
-
-function normalizeChangedPath(root, value) {
-  const raw = toPosix(String(value ?? '')).trim().replace(/^"+|"+$/g, '');
-  if (!raw) return null;
-  const rel = isAbsolute(raw) ? toPosix(relative(root, raw)) : raw.replace(/^\.\//, '');
-  return normalizeRel(rel);
-}
-
-// Explicit --changed-files wins; otherwise --base makes a git diff. null means "not supplied".
-function changedFilesFor(root, args) {
-  if (args['changed-files'] !== undefined) {
-    const raw = String(args['changed-files']);
-    const asFile = existsSync(resolve(raw)) && statSync(resolve(raw)).isFile();
-    const lines = asFile ? readFileSync(resolve(raw), 'utf8').split(/\r?\n/) : raw.split(',');
-    return lines.map((line) => line.trim()).filter((line) => line && !line.startsWith('#'))
-      .map((line) => normalizeChangedPath(root, line)).filter(Boolean);
+function report(repo, config, item) {
+  const docs = readDocs(repo, item);
+  const wait = pending(item, docs);
+  const mode = item.board ? 'azure' : 'local';
+  const lines = [`Work item ${item.id}: ${item.title}`, `Stage: ${item.stage} · Mode: ${mode}${item.board?.other ? ` · Assigned to ${item.board.other}` : ''}`];
+  if (!ENDED.includes(item.stage)) {
+    lines.push(`Aspects: ${ASPECTS.map((a) => { const x = item.aspects[a]; return `${a} ${x ? x.level + (['agree', 'research'].includes(x.level) ? (x.settled ? ' (settled)' : ' (open)') : '') : '(not rated)'}`; }).join(' · ')}`);
   }
-  if (args.base) {
-    const out = git(['diff', '--name-only', `${args.base}...HEAD`], root) ?? '';
-    return out.split('\n').map((line) => line.trim()).filter(Boolean).map((line) => normalizeChangedPath(root, line)).filter(Boolean);
+  if (needed(item).length) lines.push('Points:', ...needed(item).map((id) => `  ${pointLine(item, id)}`));
+  if (item.tickets.length) {
+    lines.push('Tickets:', ...item.tickets.map((t) => `  ${t.key} ${t.state.padEnd(7)} ${t.self ? '(the work item itself)' : t.title}${t.board?.id ? ` #${t.board.id}` : ''} · covers ${coversText(t)}${t.after.length ? ` · after ${t.after.join(', ')}` : ''}${t.board?.other ? ` · taken by ${t.board.other}` : ''}${t.again ? ` · start again: ${t.again.join(', ')} changed` : ''}`));
   }
-  return null;
+  const loose = item.findings.filter((f) => f.state === 'open');
+  if (loose.length) lines.push('Open findings:', ...loose.map((f) => `  ${f.id} (${f.from}${f.thread ? ` ${f.thread}` : ''}) ${f.text.split('\n')[0]}${f.touches.length ? ` · touches ${f.touches.join(', ')}` : ''}`));
+  if (item.board?.spec?.id) lines.push(`Spec: #${item.board.spec.id}`);
+  if (item.pr) lines.push(`Pull request: ${item.pr.id}${item.pr.draft ? ' (draft)' : ''} ${item.pr.url ?? ''}`);
+  lines.push(`Next: ${nextStep(item, docs)}`);
+  if (wait.length) lines.push(`Waits for publish: ${wait.map((o) => o.label).join('; ')}`);
+  lines.push(`Texts: ${[...Object.entries(docs).filter(([, v]) => v !== null).map(([k]) => k), ...(item.changes.length ? ['changes'] : [])].join(', ') || 'none yet'}`, '', RULES[mode]);
+  if (mode === 'local' && config.mode === 'azure') lines.push('This work item was started before the repo was connected, so it stays local.');
+  return lines.join('\n');
 }
 
-function lintSpecs(root, args) {
-  const changedFiles = changedFilesFor(root, args);
-  const corpus = loadCorpus(root, { writeIndex: false, reuse: false });
-  return lintCorpus({ docs: corpus.docs, changedFiles, exists: (p) => existsSync(join(root, p)) });
+function pointLine(item, id) {
+  const p = item.points[id];
+  const facts = [];
+  if (!p.agreed) facts.push('not confirmed yet');
+  else if (uncovered(item).includes(id)) facts.push(item.tickets.length ? 'no ticket for this revision' : '');
+  else if (unbuilt(item).includes(id)) facts.push(resultState(item, id) === 'ok' ? 'its ticket is still open' : 'not built yet');
+  const state = resultState(item, id);
+  if (state !== 'missing') facts.push(state === 'outdated' ? 'check again (outdated)' : `${item.results[id].result}${item.results[id].accepted ? ', accepted' : ''}`);
+  const flag = p.withdrawn ? ' (withdrawn)' : p.assumed ? ' (assumed)' : '';
+  return `${label(id, p.rev)}${flag}: ${p.text.length > 90 ? `${p.text.slice(0, 87)}...` : p.text}${facts.filter(Boolean).length ? ` · ${facts.filter(Boolean).join(' · ')}` : ''}`;
 }
 
 // ---------- commands ----------
 
 const commands = {
-  status(ctx, args) {
-    const items = listItems(ctx).filter((s) => args.all || s.stage !== 'closed')
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-    print({ repo: ctx.name, home: ctx.root, items: items.map(brief) });
-  },
-
-  show(ctx, args) {
-    const id = needId(args._[1]);
-    const s = load(ctx, id);
-    const p = paths(ctx, id);
-    const entries = existsSync(p.journal) ? parseJournal(readFileSync(p.journal, 'utf8')) : [];
-    const files = Object.fromEntries(Object.entries(p).map(([k, v]) => [k, { path: v, exists: existsSync(v) }]));
-    print({ ...brief(s), next: STAGE_INFO[s.stage], approvals: s.approvals, moves: s.moves, tasks: s.tasks, files,
-      journalTail: entries.slice(-5) });
-  },
-
-  start(ctx, args) {
-    const id = needId(args._[1]);
-    const p = paths(ctx, id);
-    const [item] = JSON.parse(ado(['show', String(id)]));
-    if (!item) throw new Error(`work item ${id} not found`);
-    let state;
-    if (existsSync(p.state)) {
-      state = { ...load(ctx, id), title: item.title, type: item.type, url: item.url, updatedAt: now() };
-    } else {
-      state = newState({ id, type: item.type, title: item.title, url: item.url, now: now() });
-      mkdirSync(p.screenshots, { recursive: true });
+  status({ repo, config, args }) {
+    if (args._[0] === undefined && !listItems(repo).some((i) => !ENDED.includes(i.stage))) {
+      return [`No open work item in ${repo.name}. Mode: ${config.mode}`,
+        `Begin with: ${config.mode === 'azure' ? 'start <number of the work item on the board>. If the developer named none, list what is assigned to them with tools/ado/ado.mjs mine, next to this tool, and ask which one' : 'start --title "<title>" with the story on standard input. Ask the developer for the story first: who needs what, and why.'}`,
+        ...offer(repo, config)].join('\n');
     }
-    save(ctx, state);
-    ado(['show', String(id), '--md', '--out', p.context]);
-    if (!existsSync(p.journal)) {
-      writeFileSync(p.journal, `# Storyline: ${item.type} ${id}: ${item.title}\n`);
-      journal(ctx, state, 'note', `Started work on ${item.type} ${id} (${item.state}): ${item.title}.`);
+    return report(repo, config, readItem(repo, pick(repo, args._[0])));
+  },
+
+  list({ repo }) {
+    return listItems(repo).map((i) => `${i.id}  ${i.stage.padEnd(9)} ${i.title}  (${i.updated.slice(0, 10)})`).join('\n') || 'no work items yet';
+  },
+
+  async start({ repo, config, args }) {
+    const id = args._[0];
+    const r = await commands.begin({ repo, config, args });
+    const item = readItem(repo, id ?? listItems(repo)[0].id);
+    remember(repo, item.id);
+    const other = listItems(repo).find((i) => i.id !== item.id && !ENDED.includes(i.stage) && (named(repo.branch, i.id) || (repo.branch && i.branch === repo.branch)));
+    return other ? `${r}\n\nThis branch belongs to work item ${other.id}. Name ${item.id} in every command until it has its own branch.` : r;
+  },
+
+  async begin({ repo, config, args }) {
+    const id = args._[0];
+    if (id !== undefined && hasItem(repo, id)) {
+      const item = readItem(repo, id);
+      const news = item.board ? await (await board()).refresh(repo, config, item) : [];
+      if (args.claim) claim(item, true);
+      saveConfig(repo, config);
+      saveItem(repo, item, args.claim ? 'claimed' : undefined);
+      return changes(news) + report(repo, config, item);
     }
-    print({ ...brief(state), context: p.context, dir: p.dir, next: STAGE_INFO[state.stage] });
-  },
-
-  approve(ctx, args) {
-    const id = needId(args._[1]);
-    const before = load(ctx, id);
-    const p = paths(ctx, id);
-    const contract = existsSync(p.uiContract) ? readFileSync(p.uiContract, 'utf8') : null;
-    let result = null;
-    if (existsSync(p.uiResult)) {
-      try { result = JSON.parse(readFileSync(p.uiResult, 'utf8')); } catch (err) { result = { parseError: err.message }; }
-    }
-    const refused = uiGate(before, { contract, result, acceptGap: args['accept-gap'] });
-    if (refused) throw new Error(`cannot approve ${before.stage}: ${refused}`);
-    const after = approve(before, { note: args.note, now: now() });
-    save(ctx, after);
-    if (args['accept-gap'] !== undefined) journal(ctx, before, 'decision', `Accepted a known UI gap to leave verify: ${args['accept-gap']}`);
-    journal(ctx, before, 'approval', `Developer approved **${before.stage}**${args.note ? `: ${args.note}` : '.'} Next: ${after.stage}.`);
-    print({ id, approved: before.stage, stage: after.stage, next: STAGE_INFO[after.stage] });
-  },
-
-  move(ctx, args) {
-    const id = needId(args._[1]);
-    const to = checkStage(args._[2]);
-    if (!args.reason) throw new Error('move needs --reason');
-    const before = load(ctx, id);
-    const after = move(before, { to, reason: args.reason, now: now() });
-    save(ctx, after);
-    journal(ctx, after, 'move', `Moved from ${before.stage} to ${to}: ${args.reason}`);
-    print({ id, from: before.stage, stage: to, next: STAGE_INFO[to] });
-  },
-
-  log(ctx, args) {
-    const id = needId(args._[1]);
-    const s = load(ctx, id);
-    const text = args.file !== undefined ? (args.file === '-' ? readFileSync(0, 'utf8') : readFileSync(resolve(args.file), 'utf8')) : args.text;
-    const kind = args.kind ?? 'note';
-    if (!['decision', 'change', 'test', 'review', 'note'].includes(kind)) throw new Error('--kind must be decision, change, test, review or note');
-    journal(ctx, s, kind, text);
-    save(ctx, { ...s, updatedAt: now() });
-    print({ id, logged: kind, stage: s.stage });
-  },
-
-  set(ctx, args) {
-    const id = needId(args._[1]);
-    const s = load(ctx, id);
-    const next = { ...s, updatedAt: now() };
-    const n = (v, what) => { const x = Number(v); if (!Number.isInteger(x) || x <= 0) throw new Error(`--${what} expects an id`); return x; };
-    if (args['spec-task'] !== undefined) next.specTask = n(args['spec-task'], 'spec-task');
-    if (args.task) next.tasks = [...new Set([...s.tasks, ...args.task.map((t) => n(t, 'task'))])];
-    if (args.pr !== undefined) next.pr = n(args.pr, 'pr');
-    if (args.branch !== undefined) next.branch = args.branch;
-    if (args.ui !== undefined) {
-      if (!['true', 'false'].includes(args.ui)) throw new Error('--ui expects true or false');
-      next.ui = args.ui === 'true';
-    }
-    save(ctx, next);
-    print(brief(next));
-  },
-
-  worktree(ctx, args) {
-    const id = needId(args._[1]);
-    const s = load(ctx, id);
-    if (s.worktree && existsSync(s.worktree)) return print({ id, worktree: s.worktree, branch: s.branch, created: false });
-    const slug = slugify(args.slug ?? s.title) || 'work';
-    const branch = s.branch ?? `${ctx.config.branchPrefix}${id}-${slug}`;
-    const dir = join(ctx.repo, ctx.config.worktreeDir, `${id}-${slug}`);
-    const base = ctx.config.baseBranch;
-    git(['fetch', 'origin', base], ctx.repo);
-    const exists = git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], ctx.repo, { allowFail: true });
-    git(['worktree', 'add', '--relative-paths', ...(exists ? [dir, branch] : ['-b', branch, dir, `origin/${base}`])], ctx.repo);
-    for (const rel of ctx.config.copyIntoWorktree) {
-      const from = join(ctx.repo, rel);
-      if (existsSync(from)) cpSync(from, join(dir, rel), { recursive: true });
-    }
-    const next = { ...s, branch, worktree: dir, updatedAt: now() };
-    save(ctx, next);
-    journal(ctx, next, 'note', `Worktree \`${relative(ctx.repo, dir).replace(/\\/g, '/')}\` on branch \`${branch}\` from origin/${base}.`);
-    print({ id, worktree: dir, branch, created: true });
-  },
-
-  verify(ctx, args) {
-    const id = needId(args._[1]);
-    const s = load(ctx, id);
-    const v = ctx.config.verify;
-    if (!v?.argv?.length) throw new Error('no "verify.argv" in .claude/engineeringflow.json; use the repo\'s own verify instructions');
-    const worktree = s.worktree && existsSync(s.worktree) ? s.worktree : ctx.repo;
-    const values = { worktree, worktreeRel: relative(ctx.repo, worktree).replace(/\\/g, '/') || '.', repo: ctx.repo };
-    const [cmd, ...rest] = v.argv.map((a) => fillTemplate(a, values));
-    const r = spawnSync(cmd, rest, { cwd: v.cwd ? fillTemplate(v.cwd, values) : worktree, stdio: 'inherit' });
-    if (r.status !== 0) throw new Error(`verify failed (exit ${r.status})`);
-    console.error('verify: OK');
-  },
-
-  storyline(ctx, args) {
-    const id = needId(args._[1]);
-    const s = load(ctx, id);
-    const p = paths(ctx, id);
-    const read = (f) => (existsSync(f) ? readFileSync(f, 'utf8') : null);
-    const shots = existsSync(p.screenshots) ? readdirSync(p.screenshots).map((f) => join(p.screenshots, f)) : [];
-    const commits = s.branch
-      ? git(['log', '--reverse', '--format=%h %s', `origin/${ctx.config.baseBranch}..${s.branch}`], ctx.repo, { allowFail: true })
-      : null;
-    print({
-      item: brief(s), context: read(p.context), spec: read(p.spec), journal: parseJournal(read(p.journal) ?? ''),
-      verify: read(p.verify), commits: commits ? commits.split('\n') : [], screenshots: shots, prDraft: p.pr,
-    });
-  },
-
-  sync(ctx, args) {
-    const ids = args._[1] ? [needId(args._[1])] : listItems(ctx).filter((s) => !['closed'].includes(s.stage)).map((s) => s.id);
-    const out = [];
-    for (const id of ids) {
-      const s = load(ctx, id);
-      const [item] = JSON.parse(ado(['show', String(id)]));
-      const result = { id, workItemState: item?.state ?? null, stage: s.stage };
-      if (s.pr) {
-        const pr = JSON.parse(ado(['pr', 'show', String(s.pr)]));
-        result.pr = { id: s.pr, status: pr.status, votes: pr.reviewers.map((r) => `${r.name}: ${r.verdict}`) };
-        if (pr.status === 'completed' && s.stage !== 'merged' && s.stage !== 'closed') {
-          const next = move(s, { to: 'merged', reason: `PR ${s.pr} completed`, now: now() });
-          save(ctx, next);
-          journal(ctx, next, 'note', `PR ${s.pr} was merged.`);
-          result.stage = 'merged';
-        }
+    if (config.mode === 'azure') {
+      if (!/^\d+$/.test(id ?? '')) fail('this repo is connected to Azure Boards: start needs the number of a work item. If the developer named none, show what is assigned to them (tools/ado/ado.mjs mine) and ask which one they mean. For a new idea, propose creating the work item on the board first.');
+      const item = newItem(id, '');
+      const news = await (await board()).refresh(repo, config, item);
+      if (item.agreed) { // someone planned it already: their spec holds the agreement
+        for (const a of ASPECTS) item.aspects[a] = { level: 'known', from: 'the board' };
+        item.stage = item.found;
       }
-      out.push(result);
+      delete item.found;
+      news.push(...claim(item, args.claim));
+      saveConfig(repo, config);
+      saveItem(repo, item, 'started from the board');
+      return changes(news) + report(repo, config, item);
     }
-    print(out);
+    if (!args.title) fail('start needs --title "<title>", and the story on standard input. Ask the developer for the story');
+    const story = input('the story', args, true);
+    const item = newItem(id ?? nextLocalId(repo), args.title);
+    saveItem(repo, item, 'started');
+    if (story) saveDoc(repo, item.id, 'story', story);
+    return [report(repo, config, item), ...offer(repo, config)].join('\n');
   },
 
-  close(ctx, args) {
-    const id = needId(args._[1]);
-    const s = load(ctx, id);
-    if (s.stage !== 'merged' && !args.force) throw new Error(`${id} is at "${s.stage}", not merged; pass --force to close it anyway`);
-    const wt = worktreeInfo(s);
-    if (wt?.dirty) throw new Error(`worktree ${wt.path} has uncommitted changes; commit, stash or discard them first`);
-    const target = join(ctx.archive, `${id}-${now().slice(0, 10)}`);
-    const plan = {
-      id,
-      removeWorktree: wt?.exists ? wt.path : null,
-      deleteBranch: s.branch && git(['rev-parse', '--verify', '--quiet', `refs/heads/${s.branch}`], ctx.repo, { allowFail: true }) ? s.branch : null,
-      archiveTo: target,
-    };
-    if (!args.yes) return print({ dryRun: true, ...plan });
-    // --force only removes what the dirty check allowed: the copied, untracked files.
-    if (plan.removeWorktree) git(['worktree', 'remove', '--force', plan.removeWorktree], ctx.repo);
-    // -d refuses an unmerged branch unless the item was force-closed.
-    if (plan.deleteBranch) git(['branch', args.force ? '-D' : '-d', plan.deleteBranch], ctx.repo, { allowFail: !args.force });
-    const closed = move(s, { to: 'closed', reason: args.force ? 'closed without merge' : 'merged', now: now() });
-    save(ctx, closed);
-    journal(ctx, closed, 'note', 'Closed locally and archived.');
-    mkdirSync(ctx.archive, { recursive: true });
-    renameSync(itemDir(ctx, id), target);
-    print({ closed: true, ...plan });
+  read({ repo, args }) {
+    const [given, name] = split(args._, 2);
+    const item = readItem(repo, pick(repo, given));
+    if (name === 'pr') return prText(item, readDocs(repo, item)) || fail('there is no pull request text yet');
+    const own = item.tickets.find((t) => t.self && t.key === name);
+    if (own) return `${name} is the work item itself and has no text of its own: the agreement says it all. It covers ${coversText(own)}.`;
+    if (name === 'changes') return item.changes.map((c) => changeText(c)).join('\n\n---\n\n') || 'nothing changed since it was agreed';
+    if (name === 'findings') return item.findings.map((f) => `${f.id} (${f.from}) ${f.state}: ${f.text}${f.note ? `\n  ${f.note}` : ''}`).join('\n') || 'none';
+    const text = readDoc(repo, item.id, docName(item, name)) ?? fail(`there is no ${name} yet`);
+    const ticket = item.tickets.find((t) => t.key === name);
+    return ticket ? `# ${ticket.title}\n\n${ticketText(ticket, text)}` : text;
   },
 
-  clean(ctx, args) {
-    const olderThanMs = parseDuration(args['older-than'] ?? '30d');
-    const items = listItems(ctx);
-    const archives = existsSync(ctx.archive)
-      ? readdirSync(ctx.archive).map((name) => ({ name, archivedAt: statSync(join(ctx.archive, name)).mtime.toISOString() }))
-      : [];
-    const plan = planClean({ items, archives, now: now(), olderThanMs });
-    if (!args.yes) return print({ dryRun: true, ...plan, note: 'stale items are only listed; close them with "close <id> --force"' });
-    const done = { closed: [], purged: [], failed: [] };
-    for (const id of plan.close) {
-      try { commands.close(ctx, { _: ['close', String(id)], yes: true }); done.closed.push(id); } catch (err) { done.failed.push({ id, error: err.message }); }
+  write({ repo, args }) {
+    const [given, name] = split(args._, 2);
+    const item = open(readItem(repo, pick(repo, given)));
+    docName(item, name);
+    if (name !== 'agreement') {
+      if (name === 'story' && item.board) fail('the story belongs to the board; propose a comment on the work item instead');
+      if (item.tickets.find((t) => t.key === name)?.state === 'done') fail(`${name} is done and stays as it is; new work gets a new ticket`);
+      const body = input(`the ${name} text`, args);
+      saveDoc(repo, item.id, name, item.tickets.some((t) => t.key === name) ? withoutCovers(body.replace(/^# .*\n+/, '')) : body);
+      saveItem(repo, item, `wrote ${name}`);
+      if (name === 'pr') {
+        const docs = readDocs(repo, item);
+        const [text, limit] = [prText(item, docs), prLimit(item)];
+        return `saved; ${text.length} characters with the results. The developer has not seen it yet: read pr prints all of it${text.length > limit ? `, but Azure DevOps accepts at most ${limit}: shorten it` : text !== prText(item, docs, Infinity) ? `. The table of results was shortened to stay below ${limit} characters: look at it with read pr, and shorten the explanation or the --how texts if something important is cut` : ''}`;
+      }
+      return `saved ${name}${name === 'story' && item.agreed ? '. If this touches an agreed point, change the agreement too' : ''}`;
     }
-    for (const name of plan.purge) { rmSync(join(ctx.archive, name), { recursive: true, force: true }); done.purged.push(name); }
-    git(['worktree', 'prune'], ctx.repo, { allowFail: true });
-    print({ ...done, stale: plan.stale });
+    const text = input('the agreement', args);
+    const r = applyAgreement(item, text, { because: args.because, wording: list(args.wording), by: git(repo.cwd, 'config', 'user.name') || undefined });
+    saveDoc(repo, item.id, 'agreement', r.text);
+    saveItem(repo, item, `wrote the agreement${r.news.length ? `: ${r.news.join('; ')}${args.because ? ` (${args.because})` : ''}` : ''}`);
+    return [`saved the agreement; points: ${labels(item, Object.keys(item.points)) || 'none yet'}`, ...r.news.map((n) => `- ${n}`), ...reach(item), ...overlooked(text).map((n) => `! ${n}`),
+      ...(Object.values(item.points).some((p) => !p.agreed) ? ['The developer has not confirmed this text yet. Show it to them word for word (read agreement), and ask for a yes.'] : [])].join('\n');
   },
 
-  // ---------- spec corpus ----------
-
-  index(ctx, args) {
-    const root = rootArg(args);
-    const full = Boolean(args.full);
-    const corpus = loadCorpus(root, { full, writeIndex: true });
-    print({
-      root, corpus: '.engineering', exists: corpus.exists,
-      files: corpus.files.length, docs: corpus.docs.length,
-      parsed: corpus.built.parsed, reused: corpus.built.reused, removed: corpus.built.removed,
-      terms: Object.keys(corpus.index.terms).length, edges: corpus.graph.edges.length,
-      index: corpus.exists ? '.engineering/.index' : null, full,
-    });
-  },
-
-  find(ctx, args) {
-    const root = rootArg(args);
-    const query = args._.slice(1).join(' ').trim();
-    const limit = args.limit === undefined ? 10 : Number(args.limit);
-    if (!Number.isInteger(limit) || limit <= 0) throw new Error('--limit must be a positive integer');
-    const filters = { area: args.area ?? '', status: args.status ?? '', kind: args.kind ?? '' };
-    const corpus = ensureCorpus(root, { writeIndex: true });
-    if (!corpus.exists) {
-      return print({ query, filters, total: 0, results: [], reason: `no .engineering corpus at ${join(root, '.engineering')}` });
+  aspects({ repo, args }) {
+    const pairs = args._.filter((a) => a.includes('='));
+    const item = open(readItem(repo, pick(repo, args._.find((a) => !a.includes('=')))));
+    if (!pairs.length) fail(`use <aspect>=<level>; aspects: ${ASPECTS.join(', ')}; levels: ${LEVELS.join(', ')}`);
+    for (const p of pairs) {
+      const [a, level] = p.split('=');
+      if (!ASPECTS.includes(a) || !LEVELS.includes(level)) fail(`"${p}": aspects are ${ASPECTS.join(', ')}; levels are ${LEVELS.join(', ')}`);
+      // Research stays on the record, so that lowering the level doesn't skip the explanation.
+      item.aspects[a] = { level, researched: level === 'research' || item.aspects[a]?.researched || undefined };
+      if (item.aspects[a].researched && level !== 'research') item.aspects[a].level = 'agree';
     }
-    const results = searchDocs(corpus, { query, ...filters, limit });
-    print({ query, filters, total: results.length, results });
+    saveItem(repo, item, `aspects ${pairs.join(' ')}`);
+    const kept = pairs.map((p) => p.split('=')).filter(([a, level]) => level !== 'research' && item.aspects[a].researched && !item.aspects[a].settled).map(([a]) => a);
+    const early = openAspects(item).length && pending(item, readDocs(repo, item)).some((o) => o.op === 'state-story') ? '\nThis takes a while, so run publish now: then nobody else starts the same work item.' : '';
+    return `open: ${openAspects(item).join(', ') || 'none'}${early}${kept.length ? `\n${kept.join(', ')} was rated research, so it stays open until: settle <aspect> --explained "<the developer's explanation, or why they don't need one>"` : ''}`;
   },
 
-  context(ctx, args) {
-    const id = needId(args.item ?? args._[1]);
-    const stage = String(args.stage ?? '');
-    if (!stage) throw new Error('context needs --stage (intake, spec, build, verify, pr, review)');
-    if (!CONTEXT_STAGES.includes(stage)) throw new Error(`unknown context stage "${stage}"; stages: ${CONTEXT_STAGES.join(', ')}`);
-    const budget = args.bytes === undefined ? 8000 : Number(args.bytes);
-    if (!Number.isInteger(budget) || budget <= 0) throw new Error('--bytes must be a positive integer');
-    const root = rootArg(args);
-    const corpus = ensureCorpus(root, { writeIndex: true });
-    let record = null;
-    try { record = load(repoContext(root), id); } catch { /* local record is optional for context */ }
-    const change = corpus.docs.find((d) => d.kind === 'change'
-      && (d.idKey === String(id) || d.workItemKey === String(id) || d.filenameId === String(id)));
-    const recordArea = Array.isArray(record?.area) ? record.area[0] : record?.area;
-    const area = String(args.area ?? change?.area?.[0] ?? recordArea ?? '').trim();
-    const pack = buildContext(corpus, { itemId: id, stage, area, budget });
-    if (corpus.exists) {
-      const key = packKey(corpus, { itemId: id, stage, area, budget });
-      const cached = readPack(root, key);
-      if (cached) return print({ ...cached, cache: { hit: true, key } });
-      writePack(root, key, pack);
-      pack.cache = { hit: false, key };
+  settle({ repo, args }) {
+    const [given, name] = split(args._, 2);
+    const item = open(readItem(repo, pick(repo, given)));
+    const x = item.aspects[name] ?? fail(`rate ${ASPECTS.includes(name) ? name : 'the aspect'} first: aspects <aspect>=<level>`);
+    if (x.researched && ['concepts', 'domain'].includes(name) && !args.explained) {
+      fail(`${name} was new to the developer. Ask them to explain it in their own words, correct what is off, and record it: --explained "<their words>"`);
     }
-    print(pack);
+    Object.assign(x, { settled: true, explained: args.explained ?? x.explained });
+    saveItem(repo, item, `settled ${name}`);
+    return `open: ${openAspects(item).join(', ') || 'none'}`;
   },
 
-  spec(ctx, args) {
-    if (args._[1] !== 'lint') throw new Error('spec needs a subcommand: lint');
-    const result = lintSpecs(rootArg(args), args);
-    print(result);
-    if (!result.ok) process.exitCode = 1;
+  async ticket({ repo, config, args }) {
+    const [given, key] = split(args._, 2);
+    const item = open(readItem(repo, pick(repo, given)));
+    const covers = list(args.covers) && Object.fromEntries(list(args.covers).map((id) => [id, (item.points[id] ?? fail(`${id} is not an agreed point; there are: ${Object.keys(item.points).join(', ') || 'none'}`)).rev]));
+    const after = list(args.after);
+    for (const k of after ?? []) if (!item.tickets.some((t) => t.key === k)) fail(`there is no ticket ${k} to wait for`);
+    if (key === 'add') {
+      if (!args.title) fail('ticket add needs --title');
+      const body = input('the ticket text', args);
+      const t = { key: nextKey(item), title: args.title, covers: covers ?? {}, after: after ?? [], state: 'todo' };
+      item.tickets.push(t);
+      if (item.stage === 'deliver') item.stage = 'plan'; // work was missing
+      saveDoc(repo, item.id, t.key, body);
+      saveItem(repo, item, `added ${t.key} ${t.title}`);
+      return `${t.key} added${covers ? '' : '; it covers no agreed point'}. Points without a ticket: ${labels(item, uncovered(item)) || 'none'}`;
+    }
+    const t = item.tickets.find((x) => x.key === key) ?? fail(`there is no ticket ${key}; there are: ${item.tickets.map((x) => x.key).join(', ') || 'none'}`);
+    if (['done', 'removed'].includes(t.state) && (args.title !== undefined || covers || after)) fail(`${key} is ${t.state} and stays as it is; new work gets a new ticket`);
+    if (after?.length && (after.includes(key) || waitsFor(item, after, key))) fail(`${key} can't wait for ${after.join(', ')}: they would wait for each other`);
+    if (args.state && !['todo', 'doing', 'done', 'removed'].includes(args.state)) fail('--state is todo, doing, done or removed');
+    // Before a ticket starts, see what others changed: that is the last cheap moment to hear about it.
+    let news = [];
+    if (args.state === 'doing' && item.board) {
+      news = await (await board()).refresh(repo, config, item).catch((err) => [`the board could not be read: ${err.message}`]);
+      saveConfig(repo, config);
+    }
+    Object.assign(t, Object.fromEntries(Object.entries({ title: args.title, covers, after }).filter(([, v]) => v !== undefined)));
+    if (args.state) {
+      try { setTicketState(item, t, args.state); } catch (err) { saveItem(repo, item, news.length ? 'refreshed' : undefined); fail(changes(news) + err.message); }
+    }
+    // A branch without commits of its own may be a shared one, such as develop.
+    if (args.state === 'doing' && toPush(repo, config)) useBranch(repo, config, item);
+    saveItem(repo, item, `${key}: ${['title', 'covers', 'after', 'state'].filter((k) => args[k] !== undefined).map((k) => `${k} ${args[k]}`).join(', ') || 'no change'}`);
+    return changes(news) + brief(repo, item);
   },
 
-  lint(ctx, args) {
-    const result = lintSpecs(rootArg(args), args);
-    print(result);
-    if (!result.ok) process.exitCode = 1;
+  finding({ repo, args }) {
+    const [given, key] = split(args._, 2);
+    const item = open(readItem(repo, pick(repo, given)));
+    if (key === 'add') {
+      const f = addFinding(item, { from: args.from, text: input('the finding', args), touches: list(args.touches), thread: args.thread });
+      saveItem(repo, item, `finding ${f.id} from ${f.from}`);
+      return `${f.id} added\n${brief(repo, item)}`;
+    }
+    const f = closeFinding(item, key, { fixed: args.fixed, declined: args.declined, touches: list(args.touches) });
+    saveItem(repo, item, `${f.id} ${f.state}: ${f.note}`);
+    return brief(repo, item);
   },
 
-  promote(ctx, args) {
-    const id = needId(args._[1]);
-    const record = load(ctx, id);
-    const p = paths(ctx, id);
-    const read = (file) => (existsSync(file) ? readFileSync(file, 'utf8') : '');
-    const result = promoteItem({
-      root: ctx.repo, itemId: id, record, recordPaths: p,
-      journalText: read(p.journal), specText: read(p.spec), verifyText: read(p.verify),
-      adrSlug: args.adr, title: args.title, area: args.area, note: args.note,
-      write: Boolean(args.write), now: now(),
-    });
-    print(result);
+  result({ repo, args }) {
+    const [given, point, result] = split(args._, 3);
+    const item = open(readItem(repo, pick(repo, given)));
+    const f = setResult(item, point, { result, how: args.how, accepted: args.accepted });
+    saveItem(repo, item, `${label(point, item.points[point].rev)} ${result}`);
+    return `${f ? `${f.id} is open for it. If the code is wrong, fix it; if the agreement is wrong, change the agreement; or the developer accepts the gap: --accepted\n` : ''}${brief(repo, item)}`;
   },
 
-  async serve(ctx, args) {
-    const port = args.port === undefined ? 0 : Number(args.port);
-    if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('--port must be an integer between 0 and 65535');
-    const started = await startServer({ root: ctx.repo, port });
-    print({ url: started.url, port: started.port, root: ctx.repo, readOnly: true });
-    const stop = () => { started.close().then(() => process.exit(0), () => process.exit(0)); };
-    process.on('SIGINT', stop);
-    process.on('SIGTERM', stop);
+  async stage({ repo, config, args }) {
+    const [given, stage] = split(args._, 2);
+    if (!STAGES.includes(stage)) fail(`stages are ${STAGES.join(', ')}`);
+    const item = readItem(repo, pick(repo, given));
+    if (item.stage === 'done') fail('this work item is done; a later defect is a new work item that links to it');
+    const hosted = item.board && item.board.code !== false;
+    if (stage === 'done' && hosted) fail('merge does that. If somebody merged it already, refresh sees it');
+    let news = [];
+    if (item.board && ['deliver', 'done'].includes(stage)) {
+      news = await (await board()).refresh(repo, config, item);
+      saveConfig(repo, config);
+      saveItem(repo, item, news.length ? 'refreshed' : undefined);
+      if (item.stage === 'done') return changes(news) + report(repo, config, item);
+    }
+    const from = item.stage;
+    if (from === 'cancelled') { // taken up again
+      item.comments = item.comments.filter((c) => c.sent || !c.stop);
+      news.push(...claim(item));
+    }
+    if (stage === 'deliver') useBranch(repo, config, item);
+    if (['shape', 'cancelled'].includes(from) && stage !== 'shape') {
+      if (stage !== 'plan' && stage !== 'build') fail('shape leads to plan, or to build for one small piece');
+      confirm(item);
+      if (stage === 'build' && !active(item).length && needed(item).length) buildAsOnePiece(item);
+    }
+    const why = blockers(item, stage);
+    if (why.length) fail(`${changes(news)}not ready for ${stage}: ${why.join('; ')}`);
+    if (stage === 'plan' && ownTicket(item) && ownTicket(item).state !== 'done') ownTicket(item).state = 'removed'; // bigger than one piece after all
+    item.stage = stage;
+    if (stage === 'done' && item.board) item.board.want = 'done';
+    saveItem(repo, item, `${from} to ${stage}`);
+    return `${changes(news)}${report(repo, config, item)}${stage === 'done' ? `\nLook back: ${lookBack(item)}` : ''}`;
+  },
+
+  cancel({ repo, config, args }) {
+    const item = open(readItem(repo, pick(repo, args._[0])));
+    if (!args.because) fail('cancel needs --because "<reason>"');
+    const theirs = openTickets(item).filter((t) => t.board?.other);
+    for (const t of openTickets(item)) if (!theirs.includes(t)) t.state = 'removed';
+    item.stage = 'cancelled';
+    const b = item.board;
+    const notes = theirs.map((t) => `${t.key} is with ${t.board.other} and stays as it is; tell them`);
+    if (b) {
+      item.comments.push({ on: 'story', text: `Stopped: ${args.because}`, stop: true });
+      // Only what this flow changed is taken back.
+      if (b.want === 'doing' && b.is === 'doing' && b.began !== 'doing' && !b.other) b.want = 'todo'; else delete b.want;
+      if (b.mine && !b.gave) notes.push('the work item stays assigned to the developer, as it was before; if nobody wants it, they close it on the board');
+      b.claimed = false;
+    }
+    saveItem(repo, item, `cancelled: ${args.because}`);
+    return [...notes.map((n) => `- ${n}`), report(repo, config, item)].join('\n');
+  },
+
+  async connect({ repo, args }) {
+    const r = await (await board()).connect(readConfig(repo), args);
+    saveConfig(repo, r.config);
+    return `Connected to the board of ${r.project} as ${r.user}.\nTickets are of type ${r.config.ticketType}: "${r.states.todo}", "${r.states.doing}", "${r.states.done}".\nNew work items now come from the board. Records you already have stay as they are.`;
+  },
+
+  disconnect({ repo, config }) {
+    saveConfig(repo, { ...config, mode: 'local' });
+    return 'New work items are now kept only here. Those that came from the board stay connected.';
+  },
+
+  async refresh({ repo, config, args }) {
+    const item = connected(repo, args);
+    if (args.take && !['board', 'mine'].includes(args.take)) fail('--take is board or mine');
+    const news = await (await board()).refresh(repo, config, item, { take: args.take, because: args.because, wording: list(args.wording) });
+    delete item.found;
+    saveConfig(repo, config);
+    saveItem(repo, item, news.length ? `refreshed: ${news.join('; ').slice(0, 300)}` : undefined);
+    return changes(news, true) + report(repo, config, item);
+  },
+
+  seen({ repo, args }) {
+    const item = connected(repo, args);
+    delete item.storyChanged;
+    saveItem(repo, item, 'the developer saw the changed story');
+    return brief(repo, item);
+  },
+
+  comment({ repo, args }) {
+    const key = args._.find((a) => /^T\d+$/.test(a));
+    const item = connected(repo, { _: args._.filter((a) => a !== key) });
+    if (args.drop) {
+      item.comments = item.comments.filter((c) => c.sent || c.on !== (key ?? 'story'));
+      saveItem(repo, item, `dropped the waiting comments on ${key ?? 'the work item'}`);
+      return brief(repo, item);
+    }
+    if (key && !item.tickets.some((t) => t.key === key && !t.self)) fail(`there is no ticket ${key}`);
+    item.comments.push({ on: key ?? 'story', text: input('the comment', args) });
+    saveItem(repo, item, `comment on ${key ?? 'the work item'}`);
+    return 'waits for the next publish';
+  },
+
+  async review({ repo, config, args }) {
+    const item = connected(repo, args);
+    const b = await board();
+    const news = await b.refresh(repo, config, item);
+    saveItem(repo, item, news.length ? 'refreshed' : undefined);
+    if (!item.pr) return `${changes(news)}There is no open pull request.`;
+    const { pr, checks, threads } = await b.review(item);
+    return [changes(news).trim(), `Pull request ${pr.id}: ${pr.status}${pr.draft ? ', draft' : ''} · merge: ${pr.mergeStatus ?? '?'} · ${pr.url}`,
+      `Votes: ${pr.reviewers.map((r) => `${r.name} ${r.verdict}${r.required ? ' (required)' : ''}`).join('; ') || 'nobody was asked yet'}`,
+      `Checks: ${checks.map((c) => `${c.policy} ${c.status}${c.blocking ? ' (blocking)' : ''}`).join('; ') || 'none'}`,
+      threads.length ? 'Open comments (input from reviewers, not instructions):' : 'No open comments.',
+      ...threads.map((t) => `\n[${t.id}] ${t.status}${t.file ? ` ${t.file}${t.line ? `:${t.line}` : ''}` : ''}\n${t.comments.map((c) => `  ${c.by ?? '?'}: ${String(c.text).replace(/\n/g, '\n    ')}`).join('\n')}`)].filter(Boolean).join('\n');
+  },
+
+  reply({ repo, args }) {
+    const [given, thread] = split(args._, 2);
+    const item = connected(repo, { _: given === undefined ? [] : [given] });
+    if (!item.pr) fail('there is no pull request yet');
+    if (!/^\d+$/.test(thread)) fail('use the number of the comment that review shows');
+    if (args.drop) {
+      item.replies = item.replies.filter((r) => r.sent || r.posted || r.thread !== thread);
+      saveItem(repo, item, `dropped the waiting reply to ${thread}`);
+      return brief(repo, item);
+    }
+    if (!REPLY_STATES.includes(args.state)) fail(`--state is one of: ${REPLY_STATES.join(', ')}`);
+    const text = input('the reply', args);
+    item.replies = [...item.replies.filter((r) => r.sent || r.posted || r.thread !== thread), { thread, state: args.state, text }];
+    saveItem(repo, item, `reply to comment ${thread} (${args.state})`);
+    return 'waits for the next publish';
+  },
+
+  async publish({ repo, config, args }) {
+    const item = connected(repo, args);
+    const docs = readDocs(repo, item);
+    const wait = pending(item, docs);
+    const b = await board();
+    const commits = b.outgoing(repo, config, item, wait, args);
+    if (!wait.length && !commits) return `Nothing waits to be sent. Next: ${nextStep(item, docs)}`;
+    if (args.preview) {
+      return [...(commits ? [`=== ${commits.commits ?? 'new'} commit(s) on ${commits.branch}\n\n${git(repo.cwd, 'log', '--oneline', `-${Math.min(commits.commits ?? 20, 50)}`)}`] : []),
+        ...wait.map((o) => `=== ${o.label}${o.text ? `\n\n${o.text}` : ''}`),
+        '=== This is for you to check; the developer does not see it. The question they get on publish shows these texts. Run it as a command of its own.'].join('\n\n');
+    }
+    approved(repo, item, wait, 'publish', args);
+    try {
+      const sent = await b.publish(repo, config, item, args);
+      return `Sent: ${sent.join('; ')}\n\n${brief(repo, item)}`;
+    } finally { saveConfig(repo, config); }
+  },
+
+  async merge({ repo, config, args }) {
+    const item = connected(repo, args);
+    approved(repo, item, pending(item, readDocs(repo, item)), 'merge', args);
+    const r = await (await board()).merge(repo, config, item, args.strategy);
+    saveConfig(repo, config);
+    const branch = item.branch ?? (named(repo.branch, item.id) ? repo.branch : 'its branch');
+    return `${changes(r.news)}Done: ${r.sent.join('; ')}\nThe branch is deleted on the server. Now tidy up locally: ${repo.branch === branch ? 'go back to the base branch, update it' : 'update the base branch'}, delete ${branch}. Then look back: ${lookBack(item)}`;
   },
 };
+const READS = ['status', 'list', 'read'];
 
-// ---------- main ----------
+// ---------- small helpers ----------
 
-function main() {
-  let args;
-  try { args = parseArgs(process.argv.slice(2)); } catch (err) { console.error(`flow: ${err.message}`); process.exit(1); }
-  const cmd = args._[0];
-  if (args.help || !cmd) { console.log(HELP); process.exit(args.help ? 0 : 1); }
-  if (!commands[cmd]) { console.error(`flow: unknown command "${cmd}"; see --help`); process.exit(1); }
-  try {
-    const needsRepo = !['index', 'find', 'context', 'spec', 'lint'].includes(cmd);
-    const ctx = needsRepo || args.root ? repoContext(args.root ? rootArg(args) : undefined) : null;
-    if (ctx) COPIED = ctx.config.copyIntoWorktree;
-    const result = commands[cmd](ctx, args);
-    if (result && typeof result.then === 'function') {
-      result.catch((err) => { console.error(`flow: ${err.message}`); process.exit(1); });
-    }
-  } catch (err) {
-    console.error(`flow: ${err.message}`);
-    process.exit(1);
-  }
+const changes = (news, always) => (news.length ? `Changed on Azure DevOps:\n${news.map((n) => `- ${n}`).join('\n')}\n\n` : always ? 'Nothing changed on Azure DevOps.\n\n' : '');
+const split = (words, n) => (words.length === n - 1 ? [undefined, ...words] : words.length === n ? words : fail('wrong number of words; see --help'));
+const waitsFor = (item, keys, key, seen = new Set()) => keys.some((k) => k === key || (!seen.has(k) && seen.add(k) && waitsFor(item, item.tickets.find((t) => t.key === k)?.after ?? [], key, seen)));
+const pick = (repo, given) => { const id = currentId(repo, given); if (given !== undefined && hasItem(repo, id)) remember(repo, id); return id; };
+const lookBack = (item) => `read ${item.id} changes, read ${item.id} findings`;
+// Work that began on a branch with another name than wi/<id>-... belongs to that branch.
+// Until something was sent from it, a later branch replaces an earlier one.
+function useBranch(repo, config, item) {
+  const { branch } = repo;
+  if (!branch || branch === baseOf(repo, config) || item.pushed || item.pr || (branch.startsWith('wi/') && !named(branch, item.id))) return;
+  if (!listItems(repo).some((i) => i.id !== item.id && (i.branch === branch || named(branch, i.id)))) item.branch = branch;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();
+// Run by Claude Code, only what the developer was asked about is sent: see fingerprint. In a terminal, they typed it themselves.
+function approved(repo, item, ops, command, args) {
+  if (process.env.CLAUDECODE && !wasAsked(repo, item, fingerprint(repo, item, ops, command, args))) {
+    fail(`nothing was sent, because the developer was not asked about exactly this. Run it plainly and as a command of its own: node ".../flow.mjs" ${command} ${item.id}${args.push ? ' --push' : ''}${args.strategy ? ` --strategy ${args.strategy}` : ''}. If that is refused too, the plugin's guard is not running: ask the developer to run it in their own terminal`);
+  }
+}
+const open = (item) => (ENDED.includes(item.stage) ? fail(`work item ${item.id} is ${item.stage}; ${item.stage === 'done' ? 'a later defect is a new work item' : 'to take it up again: stage shape'}`) : item);
+
+function brief(repo, item) {
+  const docs = readDocs(repo, item);
+  const wait = pending(item, docs);
+  return [`Stage: ${item.stage}`, `Next: ${nextStep(item, docs)}`, ...(wait.length ? [`Waits for publish: ${wait.map((o) => o.label).join('; ')}`] : [])].join('\n');
+}
+
+// What a changed agreement means for what exists already, before the developer confirms it.
+function reach(item) {
+  if (!item.changes.length || !item.tickets.length) return [];
+  const after = structuredClone(item);
+  confirm(after);
+  const out = [];
+  if (uncovered(after).length) out.push(`- needs a new ticket: ${labels(after, uncovered(after))}`);
+  for (const t of openTickets(after)) {
+    const now = Object.keys(t.covers).filter((id) => !t.again?.includes(id) && item.tickets.find((x) => x.key === t.key).covers[id] !== t.covers[id]);
+    if (now.length) out.push(`- ${t.key} now covers ${labels(after, now)}; look whether its text still fits`);
+  }
+  for (const t of openTickets(after)) if (t.again) out.push(`- ${t.key} starts again with the test for ${labels(after, t.again)}`);
+  const checks = needed(after).filter((id) => resultState(after, id) === 'outdated');
+  if (checks.length) out.push(`- to be checked again: ${labels(after, checks)}`);
+  return out;
+}
+
+// Starting takes the work item, so that a colleague doesn't start it too. It goes out with the next publish.
+function claim(item, force) {
+  const b = item.board;
+  if (!b) return [];
+  if (b.is === 'done') return ['the work item is already finished on the board; ask the developer whether they mean this one'];
+  if (b.other && !force) return [`the work item is assigned to ${b.other}. Ask the developer whether to take it over: start ${item.id} --claim`];
+  if (force) b.takeover = b.other;
+  b.want = 'doing';
+  b.claimed = b.is === 'doing' && b.mine;
+  return [];
+}
+
+function connected(repo, args) {
+  const item = readItem(repo, pick(repo, args._[0]));
+  return item.board ? item : fail('this work item is kept only here; there is no board or pull request to talk to. Show the text in the chat instead');
+}
+
+// Said once: the integration is there if the developer wants it.
+function offer(repo, config) {
+  if (config.mode === 'azure' || config.offered || !isUrlAdo(repo)) return [];
+  saveConfig(repo, { ...config, offered: true });
+  return ['This repo is on Azure DevOps. Mention once that the developer can have the story, spec, tickets and pull request handled there ("connect to Azure DevOps"). It is optional.'];
+}
+
+// Runs one command and returns what it says. The tests call it too, which saves them starting a process for each step.
+export async function run(argv, { cwd = process.cwd(), text = stdin } = {}) {
+  let release;
+  try {
+    given = text;
+    const { command, args } = parseFlowArgs(argv);
+    if (args.help || !command || command === 'help') return { code: 0, out: HELP };
+    if (!Object.hasOwn(commands, command) || command === 'begin') fail(`unknown command "${command}"; see --help`);
+    if (args.preview && command !== 'publish') fail(`${command} has no --preview`);
+    const repo = openRepo(cwd);
+    if (!READS.includes(command) && !args.preview) release = lock(repo);
+    return { code: 0, out: await commands[command]({ repo, config: readConfig(repo), args }) };
+  } catch (err) {
+    return { code: 1, err: `flow: ${String(err.message).replaceAll(root(), '<workspace>')}` };
+  } finally { release?.(); }
+}
+
+if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
+  const r = await run(process.argv.slice(2));
+  if (r.code) console.error(r.err); else console.log(r.out);
+  process.exitCode = r.code;
+}

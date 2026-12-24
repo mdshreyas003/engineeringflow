@@ -3,11 +3,11 @@
 // Talks to the Azure DevOps REST API with a PAT (or an Azure CLI token).
 
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  DONE_STATES, FIELD_ALIASES, LINKS, fieldOp, fieldName, frontier, htmlToText, mdToHtml, mergeTags, parseArgs, parseFieldArg, splitTags,
+  DONE_STATES, FIELD_ALIASES, fieldOp, fieldName, htmlToText, mdToHtml, mergeTags, parseArgs, parseFieldArg,
   parseRemote, relId, relationOp, summarize,
 } from './lib.mjs';
 import { PR_HELP, prCommands } from './pr.mjs';
@@ -20,9 +20,6 @@ Read
   show <id> [<id>...]         Work items with their links. --md: a readable page instead of JSON
                               (adds parents and comments). --out <file> writes it to a file.
   comments <id>               Comments, oldest first.
-  children <id> [--skip-tag t] Child items of <id>, with state and blockers (--skip-tag leaves out tagged ones, repeatable).
-  frontier <id> [--skip-tag t] Children of <id> that can start now: not done, unassigned, all
-                              blocked-by items done. Ready ones first, lowest id first.
   mine [--top N]              Open items assigned to you.
   query --wiql "<WIQL>"       Run a WIQL query (or --wiql-file <path>); returns the items.
                               @project, @Me and @today work as in the web UI.
@@ -35,24 +32,23 @@ Write
 
 Pull requests: ado.mjs pr <subcommand>   (see: ado.mjs pr --help)
 
-  fields:  --description <md> | --description-file <path|->   (also --acceptance[-file])
+  fields:  --description <md> | --description-file <path|->   (also --acceptance[-file], --repro[-file])
            --area <path> --iteration <path> --tags "a; b" --add-tag t --remove-tag t
            --field Name=value (repeatable; Name is a reference name or an alias below)
   links:   --parent <id> --child <id> --blocked-by <id> --blocks <id> --related <id>
            (all but --parent repeat). --blocked-by <x> on <id> means <x> must finish first.
 
 Options
-  --format md|html            Input format of description/acceptance/comment text (default md).
+  --format md|html            Input format of description/acceptance/repro/comment text (default md).
   --org <url> --project <name> --repo <name>  Override the target (default: parsed
                               from the git remote, or ADO_ORG / ADO_PROJECT / ADO_REPO).
-  --dry-run                   Print the JSON patch instead of sending it (create/update/link).
+  --dry-run                   Print what any write would send, without sending it.
   --help
 
 Field aliases: ${Object.keys(FIELD_ALIASES).join(', ')}
-Done states (for frontier): ${DONE_STATES.join(', ')}
 
-Auth: AZURE_DEVOPS_EXT_PAT or AZURE_DEVOPS_PAT (scope: Work Items read & write); otherwise a
-token from a signed-in Azure CLI (az login).
+Auth: AZURE_DEVOPS_EXT_PAT or AZURE_DEVOPS_PAT (scopes: Work Items read & write, Code read &
+write, Build read); otherwise a token from a signed-in Azure CLI (az login).
 Output: JSON on stdout; errors on stderr with exit 1.`;
 
 const API = '7.1';
@@ -78,6 +74,7 @@ function target(args) {
   return { org: org.replace(/\/$/, ''), project, repository };
 }
 
+let dryRun = false; // set in main(): a second lock, so no write can be sent under --dry-run
 let authHeader;
 function auth() {
   if (authHeader) return authHeader;
@@ -88,11 +85,12 @@ function auth() {
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], shell: process.platform === 'win32' }).trim();
     if (token) return (authHeader = `Bearer ${token}`);
   } catch { /* az missing or signed out */ }
-  throw new Error('no credentials: set AZURE_DEVOPS_PAT (Work Items read & write) or run "az login"');
+  throw new Error('no credentials: set AZURE_DEVOPS_PAT (Work Items read & write, Code read & write, Build read) or run "az login"');
 }
 
 async function api(t, path, { method = 'GET', body, raw, contentType, base: baseUrl, project = false, patch = false, version = API } = {}) {
   const base = baseUrl ?? t.org + (project ? `/${encodeURIComponent(t.project)}` : '');
+  if (dryRun && method !== 'GET' && !path.startsWith('/_apis/wit/wiql')) throw new Error(`refused to send ${method} ${path} under --dry-run`);
   const url = `${base}${path}${path.includes('?') ? '&' : '?'}api-version=${version}`;
   let res;
   try {
@@ -111,7 +109,7 @@ async function api(t, path, { method = 'GET', body, raw, contentType, base: base
   const text = await res.text();
   // A rejected PAT often answers 203 with an HTML sign-in page instead of 401.
   if (res.status === 401 || res.status === 203 || /^\s*</.test(text)) {
-    throw new Error(`Azure DevOps rejected the credentials (HTTP ${res.status}); check the PAT has not expired and has Work Items scope`);
+    throw new Error(`Azure DevOps rejected the credentials (HTTP ${res.status}); check the PAT has not expired and has the scopes Work Items read & write, Code read & write, Build read`);
   }
   let json;
   try { json = text ? JSON.parse(text) : {}; } catch { throw new Error(`non-JSON answer from ${path} (HTTP ${res.status})`); }
@@ -185,6 +183,8 @@ async function buildOps(t, args, current) {
   if (description !== undefined) ops.push(fieldOp('description', description));
   const acceptance = readText(args, 'acceptance');
   if (acceptance !== undefined) ops.push(fieldOp('acceptance', acceptance));
+  const repro = readText(args, 'repro');
+  if (repro !== undefined) ops.push(fieldOp('repro', repro));
   if (args.area !== undefined) ops.push(fieldOp('area', args.area));
   if (args.iteration !== undefined) ops.push(fieldOp('iteration', args.iteration));
   if (args.state !== undefined) ops.push(fieldOp('state', args.state));
@@ -249,20 +249,6 @@ const commands = {
 
   async comments(t, args) { print(await getComments(t, needId(args._[1]))); },
 
-  async children(t, args) {
-    const [parent] = await getItems(t, [needId(args._[1])]);
-    if (!parent) throw new Error(`work item ${args._[1]} not found`);
-    print(await childReport(t, parent, args['skip-tag']));
-  },
-
-  async frontier(t, args) {
-    const [parent] = await getItems(t, [needId(args._[1])]);
-    if (!parent) throw new Error(`work item ${args._[1]} not found`);
-    const all = await childReport(t, parent, args['skip-tag']);
-    print(all.filter((c) => c.state !== undefined && !DONE_STATES.includes(c.state))
-      .sort((a, b) => Number(b.ready) - Number(a.ready) || a.id - b.id));
-  },
-
   async mine(t, args) {
     const top = Math.max(1, Math.min(200, Number(args.top) || 50));
     const wiql = `SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project
@@ -310,7 +296,7 @@ const commands = {
   },
 
   async pr(t, args) {
-    const sub = prCommands[args._[1]];
+    const sub = Object.hasOwn(prCommands, args._[1]) && prCommands[args._[1]];
     if (!sub) throw new Error(`unknown pr command "${args._[1]}"; see "pr --help"`);
     await sub(t, args, { api, print, whoami, readRaw });
   },
@@ -330,21 +316,6 @@ async function runQuery(t, wiql, top) {
   const ids = r.workItems?.map((w) => w.id)
     ?? [...new Set((r.workItemRelations ?? []).map((x) => x.target?.id).filter(Boolean))];
   return ids.length ? getItems(t, ids, { relations: false }) : [];
-}
-
-async function childReport(t, parent, skipTags = []) {
-  const childIds = (parent.relations ?? []).filter((r) => r.rel === LINKS.child).map(relId);
-  if (!childIds.length) return [];
-  const skip = new Set(skipTags.map((s) => s.toLowerCase()));
-  const children = (await getItems(t, childIds))
-    .filter((c) => !splitTags(c.fields['System.Tags']).some((tag) => skip.has(tag.toLowerCase())));
-  const blockerIds = [...new Set(children.flatMap((c) => (c.relations ?? [])
-    .filter((r) => r.rel === LINKS['blocked-by']).map(relId)))];
-  const blockers = blockerIds.length ? await getItems(t, blockerIds, { fields: ['System.Id', 'System.State'] }) : [];
-  const stateOf = new Map(blockers.map((b) => [b.id, b.fields['System.State']]));
-  const done = children.filter((c) => DONE_STATES.includes(c.fields['System.State']))
-    .map((c) => ({ id: c.id, title: c.fields['System.Title'], state: c.fields['System.State'], ready: false }));
-  return [...frontier(children, stateOf), ...done].sort((a, b) => a.id - b.id);
 }
 
 async function page(t, w) {
@@ -386,7 +357,8 @@ async function main() {
   const cmd = args._[0];
   if (cmd === 'pr' && (args.help || !args._[1])) { console.log(PR_HELP); process.exit(args.help ? 0 : 1); }
   if (args.help || !cmd) { console.log(HELP); process.exit(args.help ? 0 : 1); }
-  if (!commands[cmd]) { console.error(`ado: unknown command "${cmd}"; see --help`); process.exit(1); }
+  dryRun = Boolean(args['dry-run']);
+  if (!Object.hasOwn(commands, cmd)) { console.error(`ado: unknown command "${cmd}"; see --help`); process.exit(1); }
   try {
     await commands[cmd](target(args), args);
   } catch (err) {
@@ -395,5 +367,5 @@ async function main() {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await main();
-export { commands };
+if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) await main();
+export { api, commands, getComments, getItems, page, target, whoami };
